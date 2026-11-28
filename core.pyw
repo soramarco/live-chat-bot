@@ -76,7 +76,7 @@ OLD_LOCK_FILE = os.path.join(tempfile.gettempdir(), "live_chat_overlay_running.l
 # L'API active est configurée dans api_base_url.txt à la racine de la branche main.
 # Le fallback Render permet un retour arrière si GitHub est momentanément inaccessible.
 API_CONFIG_URL = "https://raw.githubusercontent.com/soramarco/live-chat-bot/main/api_base_url.txt"
-DEFAULT_BASE_URL = "http://kg-bsz01.altare.global:25307"
+DEFAULT_BASE_URL = "http://sg-sgp11.tryaltare.ai:26731"
 BASE_URL = DEFAULT_BASE_URL
 SERVER_URL = BASE_URL + "/get_next_meme"
 POP_URL = BASE_URL + "/pop_meme"

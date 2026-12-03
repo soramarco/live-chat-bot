@@ -51,7 +51,7 @@ except Exception:
 
 _reset_log()
 log("=== Démarrage core.pyw ===")
-log("CORE_BUILD_ID=2026-11-15-rounded-media-r25-v6")
+log("CORE_BUILD_ID=2026-12-04-github-linked-v1")
 # Compatibility marker for existing LiveChat monitor versions that check this exact string: CORE_BUILD_ID=2026-10-11-frame-display-widget-v1
 
 try:
@@ -76,7 +76,7 @@ OLD_LOCK_FILE = os.path.join(tempfile.gettempdir(), "live_chat_overlay_running.l
 # L'API active est configurée dans api_base_url.txt à la racine de la branche main.
 # Le fallback Render permet un retour arrière si GitHub est momentanément inaccessible.
 API_CONFIG_URL = "https://raw.githubusercontent.com/soramarco/live-chat-bot/main/api_base_url.txt"
-DEFAULT_BASE_URL = "http://sg-sgp11.tryaltare.ai:26731"
+DEFAULT_BASE_URL = "http://88.211.218.115:25017"
 BASE_URL = DEFAULT_BASE_URL
 SERVER_URL = BASE_URL + "/get_next_meme"
 POP_URL = BASE_URL + "/pop_meme"

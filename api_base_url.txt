@@ -1,2 +1,1 @@
-# URL de base de l’API Live Chat — migration Altare.
-http://kg-bsz01.altare.global:25307
+http://88.211.218.115:25017

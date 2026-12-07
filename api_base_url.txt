@@ -1,5 +1,1 @@
-# Une URL de base par ligne : primaire en premier, secours ensuite.
-# L'adresse ci-dessous est l'ancienne adresse observée le 3 décembre 2026.
-# Remplace-la par l'adresse exacte affichée sur la nouvelle app Altare avant d'utiliser l'overlay.
-http://88.211.218.115:25017
-# Ne pas ajouter Render ou un autre hôte avant stockage partagé + verrou unique du bot Discord.
+http://nl-ams03.altare.global:25261

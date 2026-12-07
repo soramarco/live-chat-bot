@@ -1,0 +1,8 @@
+.env
+*.env
+__pycache__/
+*.py[cod]
+bot_storage.json
+bot_queue_state.json
+discord_retry_state.json
+*.tmp

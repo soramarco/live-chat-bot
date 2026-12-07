@@ -26,9 +26,10 @@ except (AttributeError, OSError):
     pass
 
 app = Flask(__name__)
-BOT_BUILD_ID = "2026-12-04-altare-github-rebuild-v1"
+BOT_BUILD_ID = "2026-12-07-process-recovery-v1"
 
 STORAGE_FILE = os.environ.get("BOT_STORAGE_FILE", "bot_storage.json")
+QUEUE_STATE_FILE = os.environ.get("BOT_QUEUE_STATE_FILE", "bot_queue_state.json")
 TARGET_CHANNEL_ID = 1544497366814560318  # Salon Discord Live Chat
 
 # La file de médias est commune à tous les clients Live Chat.
@@ -76,6 +77,93 @@ def _unique_names(values):
             seen.add(key)
     return result
 
+
+
+def _serialise_queue_item(item):
+    if not isinstance(item, dict):
+        return None
+    message_obj = item.get("message_obj")
+    control_message = item.get("control_message")
+    message_id = getattr(message_obj, "id", None) or item.get("_saved_message_id") or item.get("item_id")
+    control_message_id = getattr(control_message, "id", None) or item.get("_saved_control_message_id")
+    fields = ("item_id", "item_type", "name", "avatar", "content", "url", "duration_ms")
+    saved = {key: item.get(key) for key in fields}
+    saved["message_id"] = str(message_id) if message_id else None
+    saved["control_message_id"] = str(control_message_id) if control_message_id else None
+    return saved
+
+
+def _deserialise_queue_item(saved):
+    if not isinstance(saved, dict):
+        return None
+    fields = ("item_id", "item_type", "name", "avatar", "content", "url", "duration_ms")
+    item = {key: saved.get(key) for key in fields}
+    item["message_obj"] = None
+    item["control_message"] = None
+    item["_saved_message_id"] = saved.get("message_id") or saved.get("item_id")
+    item["_saved_control_message_id"] = saved.get("control_message_id")
+    return item
+
+
+def persist_queue_state():
+    """Sauvegarde la file locale pour survivre aux crashs de processus.
+
+    Cette copie est utile lors d'un redémarrage du processus si le disque de
+    l'application reste présent. Elle ne remplace pas une base partagée entre
+    plusieurs hébergeurs et ne survit pas à une suppression du serveur.
+    """
+    try:
+        with data_lock:
+            data = {
+                "version": 1,
+                "current_active_item": _serialise_queue_item(current_active_item),
+                "global_queue": [
+                    value for value in (_serialise_queue_item(item) for item in global_queue)
+                    if value is not None
+                ],
+                "saved_at": int(time.time()),
+            }
+            destination = os.path.abspath(QUEUE_STATE_FILE)
+            directory = os.path.dirname(destination) or "."
+            os.makedirs(directory, exist_ok=True)
+            fd, temporary_path = tempfile.mkstemp(prefix="bot_queue_", suffix=".tmp", dir=directory)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    json.dump(data, file, ensure_ascii=False, indent=2)
+                    file.flush()
+                    os.fsync(file.fileno())
+                os.replace(temporary_path, destination)
+            finally:
+                if os.path.exists(temporary_path):
+                    try:
+                        os.remove(temporary_path)
+                    except OSError:
+                        pass
+    except Exception as error:
+        print(f"[ERREUR] Sauvegarde file locale : {error}", flush=True)
+
+
+def load_queue_state():
+    """Restaure la file locale; les références Discord seront reconnectées dans on_ready."""
+    global current_active_item, global_queue
+    if not os.path.exists(QUEUE_STATE_FILE):
+        return
+    try:
+        with open(QUEUE_STATE_FILE, "r", encoding="utf-8") as file:
+            data = json.load(file)
+        with data_lock:
+            current_active_item = _deserialise_queue_item(data.get("current_active_item"))
+            global_queue = [
+                item for item in (_deserialise_queue_item(value) for value in data.get("global_queue", []))
+                if item is not None
+            ]
+        print(
+            f"[QUEUE] File restaurée depuis le disque : "
+            f"courant={'oui' if current_active_item else 'non'}, attente={len(global_queue)}."
+            , flush=True
+        )
+    except Exception as error:
+        print(f"[ERREUR] Chargement file locale : {error}", flush=True)
 
 def load_data():
     """Charge aussi l'ancien format. Les anciens noms seront migrés vers l'ID Discord
@@ -135,6 +223,7 @@ def swift_save_data():
 
 
 load_data()
+load_queue_state()
 
 
 def register_discord_user(user):
@@ -263,8 +352,12 @@ def home():
 
 @app.route("/health", methods=["GET"])
 def health_check():
-    """Endpoint léger utilisé par le contrôle de santé d'Altare."""
-    return jsonify({"status": "ok", "build": BOT_BUILD_ID}), 200
+    """Endpoint HTTP léger : indique aussi l'état de la connexion Discord."""
+    return jsonify({
+        "status": "ok",
+        "build": BOT_BUILD_ID,
+        "discord_connected": bool(bot.is_ready()),
+    }), 200
 
 
 def get_channel_panel_content():
@@ -713,6 +806,54 @@ async def repost_bottom_panel(channel, move_to_bottom=False):
             return False
 
 
+async def restore_saved_queue_references():
+    """Reconnecte les messages Discord référencés par la file sauvegardée."""
+    channel = bot.get_channel(TARGET_CHANNEL_ID)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(TARGET_CHANNEL_ID)
+        except Exception as error:
+            print(f"[QUEUE] Impossible de retrouver le salon pour restaurer la file : {error}", flush=True)
+            return
+
+    with data_lock:
+        items = []
+        if current_active_item is not None:
+            items.append((current_active_item, True))
+        items.extend((item, False) for item in global_queue)
+
+    restored = 0
+    for item, is_active in items:
+        message_id = item.get("_saved_message_id") or item.get("item_id")
+        if message_id and item.get("message_obj") is None:
+            try:
+                message = await channel.fetch_message(int(message_id))
+                item["message_obj"] = message
+                # Les URL d'attachement peuvent expirer : reprendre l'URL fraîche du message Discord.
+                if message.attachments and item.get("item_type") == "media":
+                    item["url"] = message.attachments[0].url
+            except Exception as error:
+                print(f"[QUEUE] Message source {message_id} introuvable; conservation des données média : {error}", flush=True)
+
+        control_id = item.get("_saved_control_message_id")
+        if control_id:
+            # Les vues Discord créées avant le redémarrage ne sont plus attachées
+            # au nouveau processus. On remplace l'ancien contrôle par une vue neuve.
+            try:
+                old_control = await channel.fetch_message(int(control_id))
+                await old_control.delete()
+            except Exception:
+                pass
+        item["control_message"] = None
+        if item.get("message_obj") is not None:
+            await send_control_message(item, is_active=is_active)
+        if item.get("message_obj") is not None:
+            restored += 1
+
+    persist_queue_state()
+    print(f"[QUEUE] Références Discord restaurées : {restored}/{len(items)} élément(s).", flush=True)
+
+
 @bot.event
 async def on_ready():
     print(f"[DISCORD] Connexion réussie en tant que bot ({bot.user}) | BOT_BUILD_ID={BOT_BUILD_ID}")
@@ -720,6 +861,10 @@ async def on_ready():
     if not getattr(bot, "_public_view_registered", False):
         bot.add_view(PublicControlView())
         bot._public_view_registered = True
+
+    if not getattr(bot, "_queue_refs_restored", False):
+        await restore_saved_queue_references()
+        bot._queue_refs_restored = True
 
     channel = bot.get_channel(TARGET_CHANNEL_ID)
     if channel:
@@ -799,6 +944,7 @@ async def on_message(message):
             if duplicate_item:
                 print(f"[QUEUE] Message {message_id} déjà présent, doublon ignoré.", flush=True)
             else:
+                persist_queue_state()
                 await send_control_message(item, is_active=is_first)
 
     await bot.process_commands(message)
@@ -834,6 +980,7 @@ class ItemStopView(discord.ui.View):
                 )
             else:
                 current_active_item = None
+            persist_queue_state()
 
 
 def _queue_status_text(item, active):
@@ -845,10 +992,14 @@ def _queue_status_text(item, active):
 
 async def send_control_message(item, is_active):
     try:
+        source_message = item.get("message_obj")
+        if source_message is None:
+            return
         view = ItemStopView(item, is_active)
         status_text = _queue_status_text(item, is_active)
-        message = await item["message_obj"].reply(status_text, view=view)
+        message = await source_message.reply(status_text, view=view)
         item["control_message"] = message
+        persist_queue_state()
     except Exception as error:
         print(f"Erreur critique en envoyant le message de contrôle : {error}")
 
@@ -915,6 +1066,7 @@ def _advance_shared_item_locked(log_reason):
 
     playback_finished_by.clear()
     playback_failed_by.clear()
+    persist_queue_state()
     print(f"[QUEUE] Élément {old_item_id or 'inconnu'} terminé — file avancée ({log_reason}).", flush=True)
     return next_name
 
@@ -1329,7 +1481,19 @@ async def main():
         while True:
             await asyncio.sleep(3600)
 
-    await run_discord_with_backoff(token)
+    discord_task = asyncio.create_task(run_discord_with_backoff(token), name="discord-reconnect-loop")
+    while True:
+        await asyncio.sleep(10)
+        if not flask_thread.is_alive():
+            raise RuntimeError("Le serveur Flask/Waitress s'est arrêté; le superviseur relancera l'application.")
+        if discord_task.done():
+            try:
+                error = discord_task.exception()
+            except asyncio.CancelledError:
+                error = RuntimeError("La tâche Discord a été annulée.")
+            print(f"[WATCHDOG] La boucle Discord s'est arrêtée ({error!r}); nouvelle tentative.", flush=True)
+            await asyncio.sleep(5)
+            discord_task = asyncio.create_task(run_discord_with_backoff(token), name="discord-reconnect-loop")
 
 
 if __name__ == "__main__":

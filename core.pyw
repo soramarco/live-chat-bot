@@ -51,7 +51,7 @@ except Exception:
 
 _reset_log()
 log("=== Démarrage core.pyw ===")
-log("CORE_BUILD_ID=2026-12-04-github-linked-v1")
+log("CORE_BUILD_ID=2026-12-07-api-failover-v1")
 # Compatibility marker for existing LiveChat monitor versions that check this exact string: CORE_BUILD_ID=2026-10-11-frame-display-widget-v1
 
 try:
@@ -73,21 +73,56 @@ except Exception:
 
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), "overlay_config_discord.txt")
 OLD_LOCK_FILE = os.path.join(tempfile.gettempdir(), "live_chat_overlay_running.lock")
-# L'API active est configurée dans api_base_url.txt à la racine de la branche main.
-# Le fallback Render permet un retour arrière si GitHub est momentanément inaccessible.
+# api_base_url.txt accepte une URL par ligne : primaire en premier, secours ensuite.
+# Un secours ne doit être ajouté que lorsqu'il partage la même file persistante et
+# le même verrou de bot Discord que le primaire (voir README_RESILIENCE_FR.md).
 API_CONFIG_URL = "https://raw.githubusercontent.com/soramarco/live-chat-bot/main/api_base_url.txt"
 DEFAULT_BASE_URL = "http://88.211.218.115:25017"
 BASE_URL = DEFAULT_BASE_URL
 SERVER_URL = BASE_URL + "/get_next_meme"
 POP_URL = BASE_URL + "/pop_meme"
+_API_BASE_URLS = [DEFAULT_BASE_URL]
+_API_URL_LOCK = threading.RLock()
 _API_CONFIG_REFRESH_SECONDS = 60.0
 _api_config_last_refresh = time.monotonic()  # Première lecture API immédiate; config GitHub après le lancement.
 _api_config_error_logged = False
+_api_failover_error_logged = False
+_api_primary_probe_after = 0.0
+_API_PRIMARY_PROBE_INTERVAL = 60.0
+
+
+def _valid_api_base_url(candidate):
+    candidate = str(candidate or "").strip().rstrip("/")
+    parsed = urlparse(candidate)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or any(ch.isspace() for ch in candidate):
+        raise ValueError(f"URL API invalide : {candidate!r}")
+    return candidate
+
+
+def _set_active_api_url(base_url):
+    global BASE_URL, SERVER_URL, POP_URL
+    base_url = _valid_api_base_url(base_url)
+    with _API_URL_LOCK:
+        changed = base_url != BASE_URL
+        BASE_URL = base_url
+        SERVER_URL = BASE_URL + "/get_next_meme"
+        POP_URL = BASE_URL + "/pop_meme"
+    if changed:
+        log(f"[FAILOVER] API active : {BASE_URL}")
+
+
+def _api_url_candidates():
+    with _API_URL_LOCK:
+        configured = list(_API_BASE_URLS)
+        active = BASE_URL
+    if active in configured:
+        return [active] + [url for url in configured if url != active]
+    return configured
 
 
 def _refresh_api_base_url(force=False):
-    """Recharge l'URL de l'API depuis GitHub sans modifier le token Discord."""
-    global BASE_URL, SERVER_URL, POP_URL, _api_config_last_refresh, _api_config_error_logged
+    """Recharge une liste d'URL depuis GitHub, sans modifier le token Discord."""
+    global _API_BASE_URLS, _api_config_last_refresh, _api_config_error_logged
     now = time.monotonic()
     if not force and now - _api_config_last_refresh < _API_CONFIG_REFRESH_SECONDS:
         return
@@ -100,26 +135,103 @@ def _refresh_api_base_url(force=False):
             timeout=4,
         )
         response.raise_for_status()
-        candidate = ""
+        candidates = []
         for raw_line in response.text.splitlines():
             line = raw_line.strip()
-            if line and not line.startswith("#"):
-                candidate = line
-                break
-        parsed = urlparse(candidate)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc or any(ch.isspace() for ch in candidate):
-            raise ValueError("api_base_url.txt doit contenir une URL http:// ou https:// valide")
-        candidate = candidate.rstrip("/")
-        if candidate != BASE_URL:
-            BASE_URL = candidate
-            SERVER_URL = BASE_URL + "/get_next_meme"
-            POP_URL = BASE_URL + "/pop_meme"
-            log(f"API distante mise à jour depuis GitHub : {BASE_URL}")
+            if not line or line.startswith("#"):
+                continue
+            valid = _valid_api_base_url(line)
+            if valid not in candidates:
+                candidates.append(valid)
+        if not candidates:
+            raise ValueError("api_base_url.txt ne contient aucune URL API")
+        with _API_URL_LOCK:
+            old_urls = list(_API_BASE_URLS)
+            _API_BASE_URLS = candidates
+            active_is_valid = BASE_URL in candidates
+        if not active_is_valid:
+            _set_active_api_url(candidates[0])
+        if candidates != old_urls:
+            log(f"Configuration API GitHub chargée : {len(candidates)} endpoint(s).")
         _api_config_error_logged = False
     except Exception as error:
         if force or not _api_config_error_logged:
-            log(f"Configuration API GitHub inaccessible; URL conservée ({BASE_URL}) : {type(error).__name__}: {error}")
+            log(f"Configuration API GitHub inaccessible; URL(s) conservée(s) : {type(error).__name__}: {error}")
         _api_config_error_logged = True
+
+
+def _probe_primary_for_failback(client):
+    """Après un basculement, teste périodiquement le primaire avant d'y revenir.
+
+    On exige que /health indique discord_connected=true : le simple retour HTTP
+    du serveur n'est pas suffisant si le bot Discord est encore hors ligne.
+    """
+    global _api_primary_probe_after
+    with _API_URL_LOCK:
+        if not _API_BASE_URLS or BASE_URL == _API_BASE_URLS[0]:
+            return
+        now = time.monotonic()
+        if now < _api_primary_probe_after:
+            return
+        _api_primary_probe_after = now + _API_PRIMARY_PROBE_INTERVAL
+        primary = _API_BASE_URLS[0]
+    try:
+        response = client.get(primary + "/health", timeout=(2, 2))
+        if response.status_code != 200:
+            return
+        health = response.json()
+        if health.get("status") == "ok" and health.get("discord_connected") is True:
+            _set_active_api_url(primary)
+            log("[FAILOVER] Le primaire est revenu et Discord est connecté; retour au primaire.")
+    except Exception:
+        # Échec normal pendant que le primaire se remet en route.
+        return
+
+
+def _api_request(client, method, path, *, params=None, timeout=8):
+    """Essaie les endpoints dans l'ordre actif/primaire puis secours.
+
+    Les 404 et 5xx sont considérés comme endpoints indisponibles. Une URL de
+    secours ne doit être utilisée que si tous les serveurs partagent l'état
+    persistant de la file et le même verrou Discord.
+    """
+    global _api_failover_error_logged
+    errors = []
+    last_404 = None
+    _probe_primary_for_failback(client)
+    candidates = _api_url_candidates()
+    for base_url in candidates:
+        url = base_url + path
+        try:
+            response = getattr(client, method)(url, params=params, timeout=timeout)
+            if response.status_code == 404:
+                last_404 = response
+                errors.append(f"{base_url}: HTTP 404")
+                continue
+            if response.status_code >= 500:
+                errors.append(f"{base_url}: HTTP {response.status_code}")
+                continue
+            _set_active_api_url(base_url)
+            _api_failover_error_logged = False
+            return response
+        except Exception as error:
+            errors.append(f"{base_url}: {type(error).__name__}: {error}")
+
+    if last_404 is not None and all("HTTP 404" in value for value in errors):
+        return last_404
+    detail = " | ".join(errors) if errors else "aucun endpoint configuré"
+    if not _api_failover_error_logged:
+        log(f"[FAILOVER] Tous les endpoints API sont indisponibles : {detail}")
+        _api_failover_error_logged = True
+    raise requests.RequestException("Tous les serveurs API sont indisponibles : " + detail)
+
+
+def _api_get_next(client, params):
+    return _api_request(client, "get", "/get_next_meme", params=params, timeout=(2, 6))
+
+
+def _api_post_pop(client, params):
+    return _api_request(client, "post", "/pop_meme", params=params, timeout=(2, 6))
 
 
 log(f"API initiale rapide : {BASE_URL}; actualisation GitHub différée")
@@ -1109,7 +1221,7 @@ class OverlayWindow(QWidget):
         while True:
             try:
                 _refresh_api_base_url()
-                res = session.get(SERVER_URL, params={"user": self.discord_pseudo}, timeout=10)
+                res = _api_get_next(session, {"user": self.discord_pseudo})
 
                 if res.status_code == 404:
                     count_404 += 1
@@ -1305,15 +1417,11 @@ class OverlayWindow(QWidget):
         last_error = None
         for attempt in range(4):
             try:
-                response = client.post(
-                    POP_URL,
-                    params={
-                        "user": self.discord_pseudo,
-                        "item_id": str(completed_key or ""),
-                        "reason": reason,
-                    },
-                    timeout=8,
-                )
+                response = _api_post_pop(client, {
+                    "user": self.discord_pseudo,
+                    "item_id": str(completed_key or ""),
+                    "reason": reason,
+                })
                 try:
                     result = response.json()
                 except Exception:

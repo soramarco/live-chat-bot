@@ -15,6 +15,52 @@ from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 import requests
 
 # ---------------------------------------------------------------------------
+# PROTECTION CONTRE LE PLANTAGE DU LECTEUR VIDEO (certains PC)
+# Fichiers à créer dans C:\Users\<toi>\ :
+#   overlay_wmf.txt       -> utilise le moteur vidéo "Media Foundation" de Windows
+#   overlay_no_video.txt  -> désactive les vidéos (images et textes seulement)
+# Si le lecteur plante au démarrage, overlay_no_video.txt est créé tout seul.
+# ---------------------------------------------------------------------------
+_HOME = os.path.expanduser("~")
+_WMF_FLAG = os.path.join(_HOME, "overlay_wmf.txt")
+_NO_VIDEO_FLAG = os.path.join(_HOME, "overlay_no_video.txt")
+_VIDEO_INIT_MARKER = os.path.join(_HOME, "overlay_video_init.flag")
+
+if os.path.exists(_WMF_FLAG):
+    os.environ["QT_MULTIMEDIA_PREFERRED_PLUGINS"] = "windowsmediafoundation"
+NO_VIDEO = os.path.exists(_NO_VIDEO_FLAG)
+
+
+class _NoPlayer:
+    """Faux lecteur vidéo : sert quand le vrai lecteur plante sur le PC."""
+    target_size = (850, 480)
+
+    def stop(self):
+        pass
+
+    def play(self):
+        pass
+
+    def setMedia(self, *args):
+        pass
+
+    def setMuted(self, *args):
+        pass
+
+    def setVolume(self, *args):
+        pass
+
+    def volume(self):
+        return 0
+
+    def isMuted(self):
+        return True
+
+    def errorString(self):
+        return ""
+
+
+# ---------------------------------------------------------------------------
 # JOURNAL DE DEBUG : C:\Users\<toi>\overlay_debug.log
 # (indispensable car pythonw n'affiche aucune erreur)
 # ---------------------------------------------------------------------------
@@ -53,6 +99,25 @@ _reset_log()
 log("=== Démarrage core.pyw ===")
 log("CORE_BUILD_ID=2026-12-07-api-failover-v1")
 # Compatibility marker for existing LiveChat monitor versions that check this exact string: CORE_BUILD_ID=2026-10-11-frame-display-widget-v1
+
+# Si le démarrage précédent a planté pendant l'initialisation du lecteur vidéo,
+# le marqueur est resté : on passe en mode sans vidéo pour que l'overlay marche.
+if os.path.exists(_VIDEO_INIT_MARKER):
+    log("Le lecteur vidéo a planté au démarrage précédent : mode sans vidéo activé")
+    try:
+        os.remove(_VIDEO_INIT_MARKER)
+    except Exception:
+        pass
+    try:
+        with open(_NO_VIDEO_FLAG, "w", encoding="utf-8") as _f:
+            _f.write("Supprime ce fichier pour réessayer les vidéos.\n")
+    except Exception:
+        pass
+    NO_VIDEO = True
+if os.path.exists(_WMF_FLAG):
+    log("Moteur vidéo Media Foundation demandé (overlay_wmf.txt)")
+if NO_VIDEO:
+    log("MODE SANS VIDEO ACTIF (overlay_no_video.txt)")
 
 try:
     from PyQt5.QtCore import Qt, QTimer, QUrl, QPoint, QRect, QRectF, QPointF, QSize, pyqtSignal, pyqtProperty, QPropertyAnimation, QEasingCurve
@@ -549,7 +614,7 @@ class FloatingHeader(QWidget):
         text_w = self._text_width(fm) if self._text else 0
         gap = self.GAP if (self._avatar and self._text) else 0
         total_content_width = av_w + gap + text_w
-        
+
         x = (self.width() - total_content_width) / 2.0
         if x < 0:
             x = self.PAD + 3.0
@@ -990,18 +1055,39 @@ class OverlayWindow(QWidget):
         self.video_canvas.hide()
         self.video_window = OpaqueVideoWindow()
 
-        self.video_surface = FrameSurface(self)
-        self.video_surface.frame_ready.connect(self.on_video_frame)
+        if NO_VIDEO:
+            # Ce PC ne peut pas lire les vidéos : faux lecteur, images et textes seulement.
+            log("Mode sans vidéo : images et textes seulement")
+            self.media_player = _NoPlayer()
+            self.video_surface = self.media_player
+        else:
+            # Le marqueur reste sur le disque si le lecteur plante pendant cette étape.
+            try:
+                with open(_VIDEO_INIT_MARKER, "w", encoding="utf-8") as marker:
+                    marker.write("init video\n")
+            except Exception:
+                pass
 
-        self.media_player = QMediaPlayer(None, QMediaPlayer.VideoSurface)
-        self.media_player.setVideoOutput(self.video_surface)
-        # Le son est rendu par QMediaPlayer (indépendamment de la surface vidéo).
-        # On réinitialise explicitement le volume/mute pour éviter un état hérité.
-        self.media_player.setVolume(100)
-        self.media_player.setMuted(False)
-        self.media_player.mediaStatusChanged.connect(self.on_media_status)
-        self.media_player.error.connect(self.on_media_error)
-        self.media_player.audioAvailableChanged.connect(self.on_audio_available_changed)
+            self.video_surface = FrameSurface(self)
+            self.video_surface.frame_ready.connect(self.on_video_frame)
+
+            self.media_player = QMediaPlayer(None, QMediaPlayer.VideoSurface)
+            self.media_player.setVideoOutput(self.video_surface)
+            # Le son est rendu par QMediaPlayer (indépendamment de la surface vidéo).
+            # On réinitialise explicitement le volume/mute pour éviter un état hérité.
+            self.media_player.setVolume(100)
+            self.media_player.setMuted(False)
+            self.media_player.mediaStatusChanged.connect(self.on_media_status)
+            self.media_player.error.connect(self.on_media_error)
+            self.media_player.audioAvailableChanged.connect(self.on_audio_available_changed)
+
+            # Le lecteur a démarré sans planter : on retire le marqueur.
+            try:
+                if os.path.exists(_VIDEO_INIT_MARKER):
+                    os.remove(_VIDEO_INIT_MARKER)
+            except Exception:
+                pass
+            log("Lecteur vidéo initialisé correctement")
 
         self.text_label = QLabel(self.container)
         self.text_label.setAlignment(Qt.AlignCenter)
@@ -1692,6 +1778,13 @@ class OverlayWindow(QWidget):
             ctype = data.get("content_type") or ""
             is_vid = is_video_media(url, ctype, content)
 
+            if is_vid and NO_VIDEO:
+                # Ce PC ne lit pas les vidéos : on passe tout de suite à la suivante
+                # pour ne pas bloquer la file des autres.
+                log("Mode sans vidéo : vidéo ignorée et signalée comme échec")
+                self.finish_media_playback(reason="failed")
+                return
+
             if is_vid:
                 # Vider l'image précédente avant d'afficher la vidéo afin d'éviter
                 # que le backing store transparent conserve une ancienne image.
@@ -1890,7 +1983,7 @@ class OverlayWindow(QWidget):
         if self.video_path:
             try:
                 self.media_player.stop()
-                self.media_player.setMedia(QMediaContent()) 
+                self.media_player.setMedia(QMediaContent())
                 if os.path.exists(self.video_path):
                     os.remove(self.video_path)
             except Exception:

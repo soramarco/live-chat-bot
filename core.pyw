@@ -233,6 +233,96 @@ class _CvPlayer:
             self._release()
             self._on_error(2)
 
+
+class _MciAudio:
+    """Lecture de sons (mp3, wav...) avec Windows MCI : indépendant du lecteur vidéo Qt."""
+    ALIAS = "lcaudio"
+    MIN_DISPLAY_SECONDS = 2.5
+
+    def __init__(self, on_end):
+        self._on_end = on_end
+        self._open = False
+        self._t0 = 0.0
+        self._winmm = None
+        self._ctypes = None
+        self._error = ""
+        self._timer = QTimer()
+        self._timer.setInterval(250)
+        self._timer.timeout.connect(self._poll)
+        if os.name == "nt":
+            try:
+                import ctypes
+                winmm = ctypes.WinDLL("winmm")
+                winmm.mciSendStringW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_void_p]
+                winmm.mciSendStringW.restype = ctypes.c_uint32
+                winmm.mciGetErrorStringW.argtypes = [ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_uint]
+                winmm.mciGetErrorStringW.restype = ctypes.c_int
+                self._ctypes = ctypes
+                self._winmm = winmm
+            except Exception:
+                log("Lecteur de sons MCI indisponible :\n" + traceback.format_exc())
+
+    def _send(self, command):
+        ctypes = self._ctypes
+        buffer = ctypes.create_unicode_buffer(256)
+        code = self._winmm.mciSendStringW(command, buffer, 255, None)
+        if code:
+            message = ctypes.create_unicode_buffer(256)
+            self._winmm.mciGetErrorStringW(code, message, 255)
+            raise RuntimeError(f"MCI erreur {code} : {message.value}")
+        return buffer.value
+
+    def play(self, path):
+        """Lance le son. Renvoie True si la lecture a démarré, False sinon."""
+        self.stop()
+        try:
+            if self._winmm is None:
+                raise RuntimeError("MCI indisponible sur ce système")
+            safe = str(path).replace('"', "")
+            if os.path.splitext(safe)[1].lower() == ".wav":
+                self._send(f'open "{safe}" alias {self.ALIAS}')
+            else:
+                self._send(f'open "{safe}" type mpegvideo alias {self.ALIAS}')
+            self._open = True
+            try:
+                self._send(f"setaudio {self.ALIAS} volume to 1000")
+            except Exception:
+                pass
+            self._send(f"play {self.ALIAS}")
+            self._t0 = time.monotonic()
+            self._timer.start()
+            log("Lecteur de sons : lecture démarrée")
+            return True
+        except Exception as error:
+            self._error = f"{type(error).__name__}: {error}"
+            log("Lecteur de sons : échec : " + self._error)
+            self.stop()
+            return False
+
+    def stop(self):
+        self._timer.stop()
+        if self._open:
+            self._open = False
+            for command in (f"stop {self.ALIAS}", f"close {self.ALIAS}"):
+                try:
+                    self._send(command)
+                except Exception:
+                    pass
+
+    def _poll(self):
+        if not self._open:
+            self._timer.stop()
+            return
+        elapsed = time.monotonic() - self._t0
+        try:
+            mode = self._send(f"status {self.ALIAS} mode").strip().lower()
+        except Exception:
+            mode = "stopped"
+        if mode == "stopped" and elapsed >= self.MIN_DISPLAY_SECONDS:
+            log("Lecteur de sons : fin du son")
+            self.stop()
+            self._on_end()
+
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), "overlay_config_discord.txt")
 OLD_LOCK_FILE = os.path.join(tempfile.gettempdir(), "live_chat_overlay_running.lock")
 # api_base_url.txt accepte une URL par ligne : primaire en premier, secours ensuite.
@@ -463,6 +553,60 @@ def infer_video_suffix(url, content_type, content):
     if data.startswith(b"FLV"):
         return ".flv"
     return ".mp4"
+
+
+AUDIO_EXTS = (".mp3", ".wav", ".ogg", ".oga", ".m4a", ".aac", ".flac", ".opus", ".wma")
+
+
+def is_audio_media(url, content_type, content):
+    """Détecte les sons (mp3, wav...) par type MIME, extension ou signature du fichier."""
+    mime = (content_type or "").split(";", 1)[0].strip().lower()
+    path = urlparse(url or "").path.lower()
+    data = content or b""
+
+    if mime.startswith("audio/") or path.endswith(AUDIO_EXTS):
+        return True
+    # MP3 avec étiquette ID3.
+    if data.startswith(b"ID3"):
+        return True
+    # WAV.
+    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+        return True
+    # FLAC.
+    if data.startswith(b"fLaC"):
+        return True
+    return False
+
+
+def infer_audio_suffix(url, content_type, content):
+    """Choisit une extension locale cohérente pour le lecteur de sons."""
+    path = urlparse(url or "").path.lower()
+    for ext in AUDIO_EXTS:
+        if path.endswith(ext):
+            return ext
+
+    mime = (content_type or "").split(";", 1)[0].strip().lower()
+    mime_suffixes = {
+        "audio/mpeg": ".mp3",
+        "audio/mp3": ".mp3",
+        "audio/wav": ".wav",
+        "audio/x-wav": ".wav",
+        "audio/wave": ".wav",
+        "audio/ogg": ".ogg",
+        "audio/mp4": ".m4a",
+        "audio/aac": ".aac",
+        "audio/flac": ".flac",
+        "audio/x-flac": ".flac",
+    }
+    if mime in mime_suffixes:
+        return mime_suffixes[mime]
+
+    data = content or b""
+    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+        return ".wav"
+    if data.startswith(b"fLaC"):
+        return ".flac"
+    return ".mp3"
 
 
 class UnsupportedMedia(Exception):
@@ -1190,6 +1334,9 @@ class OverlayWindow(QWidget):
                 pass
             log("Lecteur vidéo initialisé correctement")
 
+        # Lecteur de sons (mp3...) : l'en-tête (avatar + pseudo) et le texte restent affichés.
+        self.audio_player = _MciAudio(on_end=lambda: self.finish_media_playback(reason="finished"))
+
         self.text_label = QLabel(self.container)
         self.text_label.setAlignment(Qt.AlignCenter)
         self.text_label.setWordWrap(True)
@@ -1553,7 +1700,8 @@ class OverlayWindow(QWidget):
                     data["content_type"] = media_res.headers.get("Content-Type", "")
                     log(f"Média téléchargé ({len(media_res.content)} octets, {data['content_type']})")
 
-                    if not is_video_media(new_url, data["content_type"], media_res.content):
+                    if (not is_video_media(new_url, data["content_type"], media_res.content)
+                            and not is_audio_media(new_url, data["content_type"], media_res.content)):
                         displayable = self._make_displayable_image(session, new_url, media_res.content)
                         if displayable is None:
                             raise UnsupportedMedia(
@@ -1810,6 +1958,7 @@ class OverlayWindow(QWidget):
             self.current_loaded_item_key = incoming_key
             self._last_video_source_frame = QImage()
             self.media_player.stop()
+            self._stop_audio()
             self.apply_live_settings(data, force=True)
             if self.current_game_mode:
                 header_font = QFont("Segoe UI", 13, QFont.Bold)
@@ -1877,7 +2026,38 @@ class OverlayWindow(QWidget):
             self._current_image_pixmap = None
             path = urlparse(url).path.lower()
             ctype = data.get("content_type") or ""
-            is_vid = is_video_media(url, ctype, content)
+            is_aud = is_audio_media(url, ctype, content)
+            is_vid = (not is_aud) and is_video_media(url, ctype, content)
+
+            if is_aud:
+                # Son (mp3...) : on garde l'avatar, le pseudo et le texte, et on joue le son.
+                self.image_label.clear()
+                self.image_label.hide()
+                self.video_label.clear()
+                self.video_label.hide()
+                self.video_canvas.clear()
+                self.video_canvas.hide()
+                self.video_window.clear_frame()
+                self._video_frames_shown = 0
+                self._video_frames_received = 0
+                self._cleanup_video_file()
+
+                suffix = infer_audio_suffix(url, ctype, content)
+                tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+                tmp.write(content)
+                tmp.flush()
+                tmp.close()
+                self.video_path = tmp.name
+                log(f"Lecture du son : {self.video_path} ({len(content)} octets)")
+                if not self.audio_player.play(self.video_path):
+                    log("Impossible de lire ce son sur ce PC : média signalé en échec")
+                    self.finish_media_playback(reason="failed")
+                    return
+                self.show_with_fade()
+                self.raise_()
+                # Sécurité : le son se termine tout seul, ce minuteur n'est qu'un filet.
+                self.close_timer.start(300000)
+                return
 
             if is_vid:
                 # Vider l'image précédente avant d'afficher la vidéo afin d'éviter
@@ -2073,8 +2253,17 @@ class OverlayWindow(QWidget):
                 if completed_key and self._network_active_key == str(completed_key):
                     self._network_active_key = None
 
+    def _stop_audio(self):
+        player = getattr(self, "audio_player", None)
+        if player is not None:
+            try:
+                player.stop()
+            except Exception:
+                pass
+
     def _cleanup_video_file(self):
         if self.video_path:
+            self._stop_audio()
             try:
                 self.media_player.stop()
                 self.media_player.setMedia(QMediaContent())
@@ -2097,6 +2286,7 @@ class OverlayWindow(QWidget):
         # seulement l'opacité locale des widgets animés.
         self.close_timer.stop()
         self.media_player.stop()
+        self._stop_audio()
         self._last_video_source_frame = QImage()
         self.image_label.clear()
         self.video_label.clear()

@@ -18,8 +18,8 @@ import requests
 # PROTECTION CONTRE LE PLANTAGE DU LECTEUR VIDEO (certains PC)
 # Fichiers à créer dans C:\Users\<toi>\ :
 #   overlay_wmf.txt       -> utilise le moteur vidéo "Media Foundation" de Windows
-#   overlay_no_video.txt  -> désactive les vidéos (images et textes seulement)
-# Si le lecteur plante au démarrage, overlay_no_video.txt est créé tout seul.
+#   overlay_no_video.txt  -> lecteur de secours OpenCV (vidéos SANS son)
+# Si le lecteur Qt plante au démarrage, overlay_no_video.txt est créé tout seul.
 # ---------------------------------------------------------------------------
 _HOME = os.path.expanduser("~")
 _WMF_FLAG = os.path.join(_HOME, "overlay_wmf.txt")
@@ -30,34 +30,6 @@ if os.path.exists(_WMF_FLAG):
     os.environ["QT_MULTIMEDIA_PREFERRED_PLUGINS"] = "windowsmediafoundation"
 NO_VIDEO = os.path.exists(_NO_VIDEO_FLAG)
 
-
-class _NoPlayer:
-    """Faux lecteur vidéo : sert quand le vrai lecteur plante sur le PC."""
-    target_size = (850, 480)
-
-    def stop(self):
-        pass
-
-    def play(self):
-        pass
-
-    def setMedia(self, *args):
-        pass
-
-    def setMuted(self, *args):
-        pass
-
-    def setVolume(self, *args):
-        pass
-
-    def volume(self):
-        return 0
-
-    def isMuted(self):
-        return True
-
-    def errorString(self):
-        return ""
 
 
 # ---------------------------------------------------------------------------
@@ -103,7 +75,7 @@ log("CORE_BUILD_ID=2026-12-07-api-failover-v1")
 # Si le démarrage précédent a planté pendant l'initialisation du lecteur vidéo,
 # le marqueur est resté : on passe en mode sans vidéo pour que l'overlay marche.
 if os.path.exists(_VIDEO_INIT_MARKER):
-    log("Le lecteur vidéo a planté au démarrage précédent : mode sans vidéo activé")
+    log("Le lecteur vidéo Qt a planté au démarrage précédent : lecteur de secours OpenCV activé (vidéos sans son)")
     try:
         os.remove(_VIDEO_INIT_MARKER)
     except Exception:
@@ -117,7 +89,7 @@ if os.path.exists(_VIDEO_INIT_MARKER):
 if os.path.exists(_WMF_FLAG):
     log("Moteur vidéo Media Foundation demandé (overlay_wmf.txt)")
 if NO_VIDEO:
-    log("MODE SANS VIDEO ACTIF (overlay_no_video.txt)")
+    log("LECTEUR DE SECOURS OPENCV ACTIF (overlay_no_video.txt) : vidéos sans son")
 
 try:
     from PyQt5.QtCore import Qt, QTimer, QUrl, QPoint, QRect, QRectF, QPointF, QSize, pyqtSignal, pyqtProperty, QPropertyAnimation, QEasingCurve
@@ -136,20 +108,145 @@ except Exception:
     log("IMPOSSIBLE D'IMPORTER PyQt5 :\n" + traceback.format_exc())
     sys.exit(1)
 
+
+class _CvPlayer:
+    """Lecteur vidéo de secours (OpenCV, SANS son) pour les PC où le lecteur Qt plante."""
+    target_size = (850, 480)
+    MAX_SIDE = 960
+
+    def __init__(self, on_frame, on_end, on_error):
+        self._on_frame = on_frame
+        self._on_end = on_end
+        self._on_error = on_error
+        self._path = None
+        self._cap = None
+        self._cv2 = None
+        self._fps = 30.0
+        self._pos = 0
+        self._t0 = 0.0
+        self._error = ""
+        self._timer = QTimer()
+        self._timer.setTimerType(Qt.PreciseTimer)
+        self._timer.setInterval(8)
+        self._timer.timeout.connect(self._tick)
+
+    def setMuted(self, *args):
+        pass
+
+    def setVolume(self, *args):
+        pass
+
+    def volume(self):
+        return 0
+
+    def isMuted(self):
+        return True
+
+    def errorString(self):
+        return self._error
+
+    def _release(self):
+        self._timer.stop()
+        cap, self._cap = self._cap, None
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+    def stop(self):
+        # Libérer le fichier : Windows ne permet pas de supprimer une vidéo encore ouverte.
+        self._release()
+
+    def setMedia(self, content=None, *args):
+        self._release()
+        path = ""
+        try:
+            if content is not None:
+                path = content.canonicalUrl().toLocalFile()
+        except Exception:
+            path = ""
+        self._path = path or None
+
+    def play(self):
+        if not self._path or self._cap is not None:
+            return
+        try:
+            if self._cv2 is None:
+                import cv2
+                self._cv2 = cv2
+            cap = self._cv2.VideoCapture(self._path)
+            if not cap.isOpened():
+                raise RuntimeError("OpenCV n'arrive pas à ouvrir la vidéo")
+            fps = cap.get(self._cv2.CAP_PROP_FPS)
+            if not fps or fps != fps or fps < 1 or fps > 120:
+                fps = 30.0
+            self._cap = cap
+            self._fps = float(fps)
+            self._pos = 0
+            self._t0 = time.monotonic()
+            self._timer.start()
+            log(f"Lecteur OpenCV : lecture démarrée ({self._fps:.1f} images/s, sans son)")
+        except Exception as error:
+            self._error = f"{type(error).__name__}: {error}"
+            log("Lecteur OpenCV : échec au démarrage : " + self._error)
+            self._release()
+            self._on_error(1)
+
+    def _tick(self):
+        cap = self._cap
+        if cap is None:
+            return
+        try:
+            due = int((time.monotonic() - self._t0) * self._fps)
+            if due < self._pos:
+                return
+            ok = True
+            # Si le PC a du retard, on saute les images en retard pour rester synchro.
+            while self._pos <= due:
+                ok = cap.grab()
+                self._pos += 1
+                if not ok:
+                    break
+            if not ok:
+                self._release()
+                log("Lecteur OpenCV : fin de la vidéo")
+                self._on_end()
+                return
+            ok, frame = cap.retrieve()
+            if not ok or frame is None:
+                return
+            cv2 = self._cv2
+            height, width = frame.shape[:2]
+            scale = min(1.0, self.MAX_SIDE / float(max(width, height)))
+            if scale < 1.0:
+                frame = cv2.resize(frame, (max(1, int(width * scale)), max(1, int(height * scale))),
+                                   interpolation=cv2.INTER_AREA)
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            height, width = rgb.shape[:2]
+            image = QImage(rgb.data, width, height, rgb.strides[0], QImage.Format_RGB888)
+            image = image.convertToFormat(QImage.Format_RGB32)
+            self._on_frame(image)
+        except Exception as error:
+            self._error = f"{type(error).__name__}: {error}"
+            log("Lecteur OpenCV : erreur pendant la lecture : " + self._error)
+            self._release()
+            self._on_error(2)
+
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), "overlay_config_discord.txt")
 OLD_LOCK_FILE = os.path.join(tempfile.gettempdir(), "live_chat_overlay_running.lock")
 # api_base_url.txt accepte une URL par ligne : primaire en premier, secours ensuite.
 # Un secours ne doit être ajouté que lorsqu'il partage la même file persistante et
 # le même verrou de bot Discord que le primaire (voir README_RESILIENCE_FR.md).
 API_CONFIG_URL = "https://raw.githubusercontent.com/soramarco/live-chat-bot/main/api_base_url.txt"
-DEFAULT_BASE_URL = "http://88.211.218.115:25017"
+DEFAULT_BASE_URL = "http://nl-ams03.altare.global:25261"
 BASE_URL = DEFAULT_BASE_URL
 SERVER_URL = BASE_URL + "/get_next_meme"
 POP_URL = BASE_URL + "/pop_meme"
 _API_BASE_URLS = [DEFAULT_BASE_URL]
 _API_URL_LOCK = threading.RLock()
 _API_CONFIG_REFRESH_SECONDS = 60.0
-_api_config_last_refresh = time.monotonic()  # Première lecture API immédiate; config GitHub après le lancement.
+_api_config_last_refresh = time.monotonic() - _API_CONFIG_REFRESH_SECONDS  # Lecture GitHub immédiate au lancement.
 _api_config_error_logged = False
 _api_failover_error_logged = False
 _api_primary_probe_after = 0.0
@@ -1056,9 +1153,13 @@ class OverlayWindow(QWidget):
         self.video_window = OpaqueVideoWindow()
 
         if NO_VIDEO:
-            # Ce PC ne peut pas lire les vidéos : faux lecteur, images et textes seulement.
-            log("Mode sans vidéo : images et textes seulement")
-            self.media_player = _NoPlayer()
+            # Ce PC ne peut pas utiliser le lecteur Qt : lecteur de secours OpenCV (sans son).
+            log("Lecteur de secours OpenCV : vidéos affichées sans le son")
+            self.media_player = _CvPlayer(
+                on_frame=self.on_video_frame,
+                on_end=lambda: self.on_media_status(QMediaPlayer.EndOfMedia),
+                on_error=lambda code: self.on_media_error(code),
+            )
             self.video_surface = self.media_player
         else:
             # Le marqueur reste sur le disque si le lecteur plante pendant cette étape.
@@ -1777,13 +1878,6 @@ class OverlayWindow(QWidget):
             path = urlparse(url).path.lower()
             ctype = data.get("content_type") or ""
             is_vid = is_video_media(url, ctype, content)
-
-            if is_vid and NO_VIDEO:
-                # Ce PC ne lit pas les vidéos : on passe tout de suite à la suivante
-                # pour ne pas bloquer la file des autres.
-                log("Mode sans vidéo : vidéo ignorée et signalée comme échec")
-                self.finish_media_playback(reason="failed")
-                return
 
             if is_vid:
                 # Vider l'image précédente avant d'afficher la vidéo afin d'éviter

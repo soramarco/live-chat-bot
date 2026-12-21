@@ -13,6 +13,8 @@ from pathlib import Path
 from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # ---------------------------------------------------------------------------
 # LECTURE VIDEO STANDARDISEE
@@ -64,7 +66,7 @@ except Exception:
 
 _reset_log()
 log("=== Démarrage core.pyw ===")
-log("CORE_BUILD_ID=2026-12-21-universal-video-v2")
+log("CORE_BUILD_ID=2026-12-21-max-reliability-v3")
 # Compatibility marker for existing LiveChat monitor versions that check this exact string: CORE_BUILD_ID=2026-10-11-frame-display-widget-v1
 
 # Anciennes versions : un marqueur de crash activait OpenCV, qui affiche la vidéo
@@ -78,6 +80,36 @@ for _legacy_marker in (_VIDEO_INIT_MARKER, _NO_VIDEO_FLAG):
             log(f"Impossible de supprimer l'ancien marqueur {_legacy_marker}: {marker_error}")
 if os.name == "nt":
     log("Backend multimédia Windows préféré : windowsmediafoundation")
+
+# Le bot ne sert que des MP4 normalisés (80 Mio d'entrée, environ 85 Mio max
+# de sortie avec nos limites). Cette marge protège la RAM des clients.
+MAX_MEDIA_DOWNLOAD_BYTES = 110 * 1024 * 1024
+
+
+def create_network_session():
+    """Session HTTP avec reprises pour GET/HEAD uniquement (jamais de retry auto sur POST)."""
+    retry = Retry(
+        total=4,
+        connect=3,
+        read=2,
+        status=3,
+        backoff_factor=0.35,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset(("GET", "HEAD")),
+        respect_retry_after_header=True,
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(
+        max_retries=retry,
+        pool_connections=8,
+        pool_maxsize=8,
+    )
+    session = requests.Session()
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    session.headers.update({"User-Agent": "LiveChatOverlay/3.0"})
+    return session
+
 
 try:
     from PyQt5.QtCore import Qt, QTimer, QUrl, QPoint, QRect, QRectF, QPointF, QSize, pyqtSignal, pyqtProperty, QPropertyAnimation, QEasingCurve
@@ -1378,7 +1410,7 @@ class OverlayWindow(QWidget):
         la fois. Si Stop retire l'élément courant ou si le serveur promeut le
         suivant, on arrête localement l'ancien média sans envoyer un second pop.
         """
-        session = requests.Session()
+        session = create_network_session()
         last_logged = None
         last_err = None
         count_404 = 0
@@ -1528,21 +1560,36 @@ class OverlayWindow(QWidget):
                     self.cancel_current_requested.emit()
 
                 try:
-                    media_res = session.get(new_url, timeout=20)
+                    media_res = session.get(new_url, timeout=(5, 45))
                     if media_res.status_code != 200:
                         raise RuntimeError(f"téléchargement du média : HTTP {media_res.status_code}")
 
+                    declared_length = media_res.headers.get("Content-Length")
+                    if declared_length:
+                        try:
+                            if int(declared_length) > MAX_MEDIA_DOWNLOAD_BYTES:
+                                raise UnsupportedMedia(
+                                    f"média trop volumineux ({declared_length} octets)"
+                                )
+                        except ValueError:
+                            log("En-tête Content-Length illisible; contrôle après téléchargement")
+                    media_content = media_res.content
+                    if len(media_content) > MAX_MEDIA_DOWNLOAD_BYTES:
+                        raise UnsupportedMedia(
+                            f"média trop volumineux ({len(media_content)} octets)"
+                        )
+
                     data["url"] = new_url
                     data["item_id"] = item_key
-                    data["content_bytes"] = media_res.content
+                    data["content_bytes"] = media_content
                     data["content_type"] = media_res.headers.get("Content-Type", "")
                     if data.get("normalized"):
                         log("Média vidéo normalisé reçu : MP4/H.264/AAC")
-                    log(f"Média téléchargé ({len(media_res.content)} octets, {data['content_type']})")
+                    log(f"Média téléchargé ({len(media_content)} octets, {data['content_type']})")
 
-                    if (not is_video_media(new_url, data["content_type"], media_res.content)
-                            and not is_audio_media(new_url, data["content_type"], media_res.content)):
-                        displayable = self._make_displayable_image(session, new_url, media_res.content)
+                    if (not is_video_media(new_url, data["content_type"], media_content)
+                            and not is_audio_media(new_url, data["content_type"], media_content)):
+                        displayable = self._make_displayable_image(session, new_url, media_content)
                         if displayable is None:
                             raise UnsupportedMedia(
                                 "format d'image non supporté (" + data["content_type"] + ")")
@@ -2029,12 +2076,17 @@ class OverlayWindow(QWidget):
 
     def on_audio_available_changed(self, available):
         try:
+            # Certains backends Windows annoncent la piste après le chargement vidéo.
+            # Réappliquer le volume à cet instant évite de conserver un état audio muet.
+            if available:
+                self.media_player.setMuted(False)
+                self.media_player.setVolume(100)
             log(
                 f"Piste audio vidéo disponible={bool(available)}, "
                 f"volume Qt={self.media_player.volume()}, muet Qt={self.media_player.isMuted()}"
             )
         except Exception as error:
-            log(f"Diagnostic audio indisponible : {error}")
+            log(f"Diagnostic/réglage audio indisponible : {error}")
 
     def check_video_start(self, item_key):
         """Évite qu'un client sans décodage vidéo bloque indéfiniment la file partagée."""

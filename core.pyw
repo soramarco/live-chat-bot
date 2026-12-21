@@ -15,22 +15,17 @@ from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 import requests
 
 # ---------------------------------------------------------------------------
-# PROTECTION CONTRE LE PLANTAGE DU LECTEUR VIDEO (certains PC)
-# Fichiers à créer dans C:\Users\<toi>\ :
-#   overlay_wmf.txt       -> utilise le moteur vidéo "Media Foundation" de Windows
-#   overlay_no_video.txt  -> lecteur de secours OpenCV (vidéos SANS son)
-# Si le lecteur Qt plante au démarrage, overlay_no_video.txt est créé tout seul.
+# LECTURE VIDEO STANDARDISEE
+# Le serveur convertit les pièces jointes en MP4 H.264/AAC. Les marqueurs
+# historiques OpenCV (muets) sont supprimés pour revenir au lecteur Qt audio/vidéo.
 # ---------------------------------------------------------------------------
 _HOME = os.path.expanduser("~")
-_WMF_FLAG = os.path.join(_HOME, "overlay_wmf.txt")
 _NO_VIDEO_FLAG = os.path.join(_HOME, "overlay_no_video.txt")
 _VIDEO_INIT_MARKER = os.path.join(_HOME, "overlay_video_init.flag")
 
-if os.path.exists(_WMF_FLAG):
+# Sur Windows, préférer Media Foundation, adapté au MP4 H.264/AAC normalisé.
+if os.name == "nt":
     os.environ["QT_MULTIMEDIA_PREFERRED_PLUGINS"] = "windowsmediafoundation"
-NO_VIDEO = os.path.exists(_NO_VIDEO_FLAG)
-
-
 
 # ---------------------------------------------------------------------------
 # JOURNAL DE DEBUG : C:\Users\<toi>\overlay_debug.log
@@ -69,27 +64,20 @@ except Exception:
 
 _reset_log()
 log("=== Démarrage core.pyw ===")
-log("CORE_BUILD_ID=2026-12-07-api-failover-v1")
+log("CORE_BUILD_ID=2026-12-21-universal-video-v2")
 # Compatibility marker for existing LiveChat monitor versions that check this exact string: CORE_BUILD_ID=2026-10-11-frame-display-widget-v1
 
-# Si le démarrage précédent a planté pendant l'initialisation du lecteur vidéo,
-# le marqueur est resté : on passe en mode sans vidéo pour que l'overlay marche.
-if os.path.exists(_VIDEO_INIT_MARKER):
-    log("Le lecteur vidéo Qt a planté au démarrage précédent : lecteur de secours OpenCV activé (vidéos sans son)")
-    try:
-        os.remove(_VIDEO_INIT_MARKER)
-    except Exception:
-        pass
-    try:
-        with open(_NO_VIDEO_FLAG, "w", encoding="utf-8") as _f:
-            _f.write("Supprime ce fichier pour réessayer les vidéos.\n")
-    except Exception:
-        pass
-    NO_VIDEO = True
-if os.path.exists(_WMF_FLAG):
-    log("Moteur vidéo Media Foundation demandé (overlay_wmf.txt)")
-if NO_VIDEO:
-    log("LECTEUR DE SECOURS OPENCV ACTIF (overlay_no_video.txt) : vidéos sans son")
+# Anciennes versions : un marqueur de crash activait OpenCV, qui affiche la vidéo
+# mais supprime son audio. On retire ces marqueurs hérités et on réessaie Qt/WMF.
+for _legacy_marker in (_VIDEO_INIT_MARKER, _NO_VIDEO_FLAG):
+    if os.path.exists(_legacy_marker):
+        try:
+            os.remove(_legacy_marker)
+            log(f"Ancien marqueur vidéo ignoré et supprimé : {os.path.basename(_legacy_marker)}")
+        except OSError as marker_error:
+            log(f"Impossible de supprimer l'ancien marqueur {_legacy_marker}: {marker_error}")
+if os.name == "nt":
+    log("Backend multimédia Windows préféré : windowsmediafoundation")
 
 try:
     from PyQt5.QtCore import Qt, QTimer, QUrl, QPoint, QRect, QRectF, QPointF, QSize, pyqtSignal, pyqtProperty, QPropertyAnimation, QEasingCurve
@@ -107,131 +95,6 @@ try:
 except Exception:
     log("IMPOSSIBLE D'IMPORTER PyQt5 :\n" + traceback.format_exc())
     sys.exit(1)
-
-
-class _CvPlayer:
-    """Lecteur vidéo de secours (OpenCV, SANS son) pour les PC où le lecteur Qt plante."""
-    target_size = (850, 480)
-    MAX_SIDE = 960
-
-    def __init__(self, on_frame, on_end, on_error):
-        self._on_frame = on_frame
-        self._on_end = on_end
-        self._on_error = on_error
-        self._path = None
-        self._cap = None
-        self._cv2 = None
-        self._fps = 30.0
-        self._pos = 0
-        self._t0 = 0.0
-        self._error = ""
-        self._timer = QTimer()
-        self._timer.setTimerType(Qt.PreciseTimer)
-        self._timer.setInterval(8)
-        self._timer.timeout.connect(self._tick)
-
-    def setMuted(self, *args):
-        pass
-
-    def setVolume(self, *args):
-        pass
-
-    def volume(self):
-        return 0
-
-    def isMuted(self):
-        return True
-
-    def errorString(self):
-        return self._error
-
-    def _release(self):
-        self._timer.stop()
-        cap, self._cap = self._cap, None
-        if cap is not None:
-            try:
-                cap.release()
-            except Exception:
-                pass
-
-    def stop(self):
-        # Libérer le fichier : Windows ne permet pas de supprimer une vidéo encore ouverte.
-        self._release()
-
-    def setMedia(self, content=None, *args):
-        self._release()
-        path = ""
-        try:
-            if content is not None:
-                path = content.canonicalUrl().toLocalFile()
-        except Exception:
-            path = ""
-        self._path = path or None
-
-    def play(self):
-        if not self._path or self._cap is not None:
-            return
-        try:
-            if self._cv2 is None:
-                import cv2
-                self._cv2 = cv2
-            cap = self._cv2.VideoCapture(self._path)
-            if not cap.isOpened():
-                raise RuntimeError("OpenCV n'arrive pas à ouvrir la vidéo")
-            fps = cap.get(self._cv2.CAP_PROP_FPS)
-            if not fps or fps != fps or fps < 1 or fps > 120:
-                fps = 30.0
-            self._cap = cap
-            self._fps = float(fps)
-            self._pos = 0
-            self._t0 = time.monotonic()
-            self._timer.start()
-            log(f"Lecteur OpenCV : lecture démarrée ({self._fps:.1f} images/s, sans son)")
-        except Exception as error:
-            self._error = f"{type(error).__name__}: {error}"
-            log("Lecteur OpenCV : échec au démarrage : " + self._error)
-            self._release()
-            self._on_error(1)
-
-    def _tick(self):
-        cap = self._cap
-        if cap is None:
-            return
-        try:
-            due = int((time.monotonic() - self._t0) * self._fps)
-            if due < self._pos:
-                return
-            ok = True
-            # Si le PC a du retard, on saute les images en retard pour rester synchro.
-            while self._pos <= due:
-                ok = cap.grab()
-                self._pos += 1
-                if not ok:
-                    break
-            if not ok:
-                self._release()
-                log("Lecteur OpenCV : fin de la vidéo")
-                self._on_end()
-                return
-            ok, frame = cap.retrieve()
-            if not ok or frame is None:
-                return
-            cv2 = self._cv2
-            height, width = frame.shape[:2]
-            scale = min(1.0, self.MAX_SIDE / float(max(width, height)))
-            if scale < 1.0:
-                frame = cv2.resize(frame, (max(1, int(width * scale)), max(1, int(height * scale))),
-                                   interpolation=cv2.INTER_AREA)
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            height, width = rgb.shape[:2]
-            image = QImage(rgb.data, width, height, rgb.strides[0], QImage.Format_RGB888)
-            image = image.convertToFormat(QImage.Format_RGB32)
-            self._on_frame(image)
-        except Exception as error:
-            self._error = f"{type(error).__name__}: {error}"
-            log("Lecteur OpenCV : erreur pendant la lecture : " + self._error)
-            self._release()
-            self._on_error(2)
 
 
 class _MciAudio:
@@ -1296,43 +1159,18 @@ class OverlayWindow(QWidget):
         self.video_canvas.hide()
         self.video_window = OpaqueVideoWindow()
 
-        if NO_VIDEO:
-            # Ce PC ne peut pas utiliser le lecteur Qt : lecteur de secours OpenCV (sans son).
-            log("Lecteur de secours OpenCV : vidéos affichées sans le son")
-            self.media_player = _CvPlayer(
-                on_frame=self.on_video_frame,
-                on_end=lambda: self.on_media_status(QMediaPlayer.EndOfMedia),
-                on_error=lambda code: self.on_media_error(code),
-            )
-            self.video_surface = self.media_player
-        else:
-            # Le marqueur reste sur le disque si le lecteur plante pendant cette étape.
-            try:
-                with open(_VIDEO_INIT_MARKER, "w", encoding="utf-8") as marker:
-                    marker.write("init video\n")
-            except Exception:
-                pass
-
-            self.video_surface = FrameSurface(self)
-            self.video_surface.frame_ready.connect(self.on_video_frame)
-
-            self.media_player = QMediaPlayer(None, QMediaPlayer.VideoSurface)
-            self.media_player.setVideoOutput(self.video_surface)
-            # Le son est rendu par QMediaPlayer (indépendamment de la surface vidéo).
-            # On réinitialise explicitement le volume/mute pour éviter un état hérité.
-            self.media_player.setVolume(100)
-            self.media_player.setMuted(False)
-            self.media_player.mediaStatusChanged.connect(self.on_media_status)
-            self.media_player.error.connect(self.on_media_error)
-            self.media_player.audioAvailableChanged.connect(self.on_audio_available_changed)
-
-            # Le lecteur a démarré sans planter : on retire le marqueur.
-            try:
-                if os.path.exists(_VIDEO_INIT_MARKER):
-                    os.remove(_VIDEO_INIT_MARKER)
-            except Exception:
-                pass
-            log("Lecteur vidéo initialisé correctement")
+        # Toujours QMediaPlayer : la vidéo normalisée et sa piste AAC passent
+        # par le même backend audio/vidéo Windows, sans lecteur de secours muet.
+        self.video_surface = FrameSurface(self)
+        self.video_surface.frame_ready.connect(self.on_video_frame)
+        self.media_player = QMediaPlayer(None, QMediaPlayer.VideoSurface)
+        self.media_player.setVideoOutput(self.video_surface)
+        self.media_player.setVolume(100)
+        self.media_player.setMuted(False)
+        self.media_player.mediaStatusChanged.connect(self.on_media_status)
+        self.media_player.error.connect(self.on_media_error)
+        self.media_player.audioAvailableChanged.connect(self.on_audio_available_changed)
+        log("Lecteur QMediaPlayer initialisé : volume=100, muet=False")
 
         # Lecteur de sons (mp3...) : l'en-tête (avatar + pseudo) et le texte restent affichés.
         self.audio_player = _MciAudio(on_end=lambda: self.finish_media_playback(reason="finished"))
@@ -1698,6 +1536,8 @@ class OverlayWindow(QWidget):
                     data["item_id"] = item_key
                     data["content_bytes"] = media_res.content
                     data["content_type"] = media_res.headers.get("Content-Type", "")
+                    if data.get("normalized"):
+                        log("Média vidéo normalisé reçu : MP4/H.264/AAC")
                     log(f"Média téléchargé ({len(media_res.content)} octets, {data['content_type']})")
 
                     if (not is_video_media(new_url, data["content_type"], media_res.content)
@@ -2089,7 +1929,7 @@ class OverlayWindow(QWidget):
                 self.show_with_fade()
                 self.raise_()
                 video_item_key = self.current_loaded_item_key
-                QTimer.singleShot(100, self.media_player.play)
+                QTimer.singleShot(100, self._start_video_playback)
                 # Certains PC peuvent ne produire ni erreur Qt ni frame vidéo
                 # (codec/backend différent). Ne pas bloquer le quorum indéfiniment.
                 QTimer.singleShot(12000, lambda key=video_item_key: self.check_video_start(key))
@@ -2129,6 +1969,27 @@ class OverlayWindow(QWidget):
             self.video_canvas.setFixedSize(int(w), int(h))
         elif self.video_canvas.isHidden() or self._last_video_source_frame.isNull():
             self.video_canvas.setFixedSize(int(w), int(h))
+
+    def _start_video_playback(self):
+        """Démarre la vidéo puis réapplique les réglages audio après l'initialisation Qt."""
+        try:
+            self.media_player.setMuted(False)
+            self.media_player.setVolume(100)
+            self.media_player.play()
+            QTimer.singleShot(400, self._restore_video_audio)
+        except Exception as error:
+            log(f"Démarrage du lecteur vidéo impossible : {type(error).__name__}: {error}")
+
+    def _restore_video_audio(self):
+        try:
+            self.media_player.setMuted(False)
+            self.media_player.setVolume(100)
+            log(
+                f"Audio vidéo confirmé après démarrage : volume Qt={self.media_player.volume()}, "
+                f"muet Qt={self.media_player.isMuted()}"
+            )
+        except Exception as error:
+            log(f"Réapplication du volume après démarrage impossible : {error}")
 
     def on_video_frame(self, img):
         if self.current_loaded_url is None or img is None or img.isNull():
@@ -2192,12 +2053,22 @@ class OverlayWindow(QWidget):
             self.finish_media_playback(reason="failed")
 
     def on_media_status(self, status):
-        if status == QMediaPlayer.EndOfMedia:
+        if status in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia):
+            try:
+                self.media_player.setMuted(False)
+                self.media_player.setVolume(100)
+                log(
+                    f"Audio réappliqué après chargement : volume Qt={self.media_player.volume()}, "
+                    f"muet Qt={self.media_player.isMuted()}"
+                )
+            except Exception as error:
+                log(f"Réapplication audio après chargement impossible : {error}")
+        elif status == QMediaPlayer.EndOfMedia:
             log("Fin de la vidéo")
             self.finish_media_playback(reason="finished")
         elif status == QMediaPlayer.InvalidMedia:
             item_key = self.current_loaded_item_key
-            log("Vidéo invalide : codec manquant sur ce PC ?")
+            log("Vidéo invalide : le MP4 H.264/AAC normalisé n'a pas été accepté par le lecteur")
             QTimer.singleShot(1500, lambda key=item_key: self._finish_failed_if_current(key, "InvalidMedia"))
 
     def on_media_error(self, err):

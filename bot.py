@@ -6,6 +6,11 @@ import time
 import tempfile
 import sys
 import email.utils
+import hashlib
+import re
+import shutil
+import subprocess
+from pathlib import Path
 from threading import Thread
 
 from dotenv import load_dotenv
@@ -15,7 +20,7 @@ load_dotenv(override=False)
 
 import discord
 from discord.ext import commands
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, send_from_directory, abort, url_for
 
 # Render captures stdout/stderr; line buffering makes startup and retry diagnostics
 # visible immediately instead of appearing delayed or out of order.
@@ -26,11 +31,26 @@ except (AttributeError, OSError):
     pass
 
 app = Flask(__name__)
-BOT_BUILD_ID = "2026-12-07-process-recovery-v1"
+BOT_BUILD_ID = "2026-12-21-universal-video-v2"
 
 STORAGE_FILE = os.environ.get("BOT_STORAGE_FILE", "bot_storage.json")
 QUEUE_STATE_FILE = os.environ.get("BOT_QUEUE_STATE_FILE", "bot_queue_state.json")
 TARGET_CHANNEL_ID = 1544497366814560318  # Salon Discord Live Chat
+
+# Normalisation serveur des pièces jointes vidéo : tous les clients reçoivent
+# le même MP4 H.264/AAC au lieu de devoir décoder le codec d'origine.
+MEDIA_CACHE_DIR = os.path.abspath(os.environ.get("LIVECHAT_MEDIA_DIR", "livechat_media"))
+MAX_VIDEO_ATTACHMENT_BYTES = int(os.environ.get("LIVECHAT_MAX_VIDEO_BYTES", str(80 * 1024 * 1024)))
+MAX_VIDEO_DURATION_SECONDS = int(os.environ.get("LIVECHAT_MAX_VIDEO_DURATION_SECONDS", "300"))
+VIDEO_TRANSCODE_TIMEOUT_SECONDS = int(os.environ.get("LIVECHAT_TRANSCODE_TIMEOUT_SECONDS", "240"))
+MEDIA_CACHE_MAX_BYTES = int(os.environ.get("LIVECHAT_MEDIA_CACHE_MAX_BYTES", str(512 * 1024 * 1024)))
+VIDEO_ATTACHMENT_EXTS = (
+    ".mp4", ".m4v", ".mov", ".webm", ".avi", ".mkv", ".wmv", ".flv",
+    ".mpeg", ".mpg", ".3gp", ".ogv", ".ts", ".m2ts", ".mts",
+)
+_FFMPEG_EXE = None
+_FFMPEG_LOCK = threading.Lock()
+os.makedirs(MEDIA_CACHE_DIR, exist_ok=True)
 
 # La file de médias est commune à tous les clients Live Chat.
 # Les préférences (activation, position, Mode Jeu) sont, elles, propres à chaque ID Discord.
@@ -86,7 +106,7 @@ def _serialise_queue_item(item):
     control_message = item.get("control_message")
     message_id = getattr(message_obj, "id", None) or item.get("_saved_message_id") or item.get("item_id")
     control_message_id = getattr(control_message, "id", None) or item.get("_saved_control_message_id")
-    fields = ("item_id", "item_type", "name", "avatar", "content", "url", "duration_ms")
+    fields = ("item_id", "item_type", "name", "avatar", "content", "url", "duration_ms", "normalized_media_file")
     saved = {key: item.get(key) for key in fields}
     saved["message_id"] = str(message_id) if message_id else None
     saved["control_message_id"] = str(control_message_id) if control_message_id else None
@@ -96,7 +116,7 @@ def _serialise_queue_item(item):
 def _deserialise_queue_item(saved):
     if not isinstance(saved, dict):
         return None
-    fields = ("item_id", "item_type", "name", "avatar", "content", "url", "duration_ms")
+    fields = ("item_id", "item_type", "name", "avatar", "content", "url", "duration_ms", "normalized_media_file")
     item = {key: saved.get(key) for key in fields}
     item["message_obj"] = None
     item["control_message"] = None
@@ -343,6 +363,278 @@ def _display_name_for_key(key):
     if not key.isdigit():
         return key
     return "Utilisateur"
+
+
+# ---------------------------------------------------------------------------
+# VIDEO INGESTION / TRANSCODING
+# ---------------------------------------------------------------------------
+def _is_video_attachment(attachment):
+    filename = str(getattr(attachment, "filename", "") or "").lower()
+    mime = str(getattr(attachment, "content_type", "") or "").split(";", 1)[0].lower()
+    return mime.startswith("video/") or filename.endswith(VIDEO_ATTACHMENT_EXTS)
+
+
+def _safe_cached_video_name(filename):
+    return bool(re.fullmatch(r"[a-f0-9]{24}\.mp4", str(filename or "")))
+
+
+def _cached_video_exists(filename):
+    return _safe_cached_video_name(filename) and os.path.isfile(os.path.join(MEDIA_CACHE_DIR, filename))
+
+
+def _get_ffmpeg_executable():
+    """Retourne un FFmpeg qui possède bien les encodeurs H.264 et AAC."""
+    global _FFMPEG_EXE
+    with _FFMPEG_LOCK:
+        if _FFMPEG_EXE and os.path.isfile(_FFMPEG_EXE):
+            return _FFMPEG_EXE
+
+        candidates = []
+        configured = os.environ.get("FFMPEG_BINARY", "").strip()
+        if configured:
+            candidates.append(configured)
+        system_ffmpeg = shutil.which("ffmpeg")
+        if system_ffmpeg:
+            candidates.append(system_ffmpeg)
+        try:
+            import imageio_ffmpeg
+            candidates.append(imageio_ffmpeg.get_ffmpeg_exe())
+        except Exception as error:
+            print(f"[VIDEO] Binaire imageio-ffmpeg indisponible : {type(error).__name__}: {error}", flush=True)
+
+        seen = set()
+        for candidate in candidates:
+            candidate = os.path.abspath(candidate)
+            if candidate in seen or not os.path.isfile(candidate):
+                continue
+            seen.add(candidate)
+            try:
+                result = subprocess.run(
+                    [candidate, "-hide_banner", "-encoders"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+                encoders = result.stdout or ""
+                if "libx264" in encoders and re.search(r"\baac\b", encoders):
+                    _FFMPEG_EXE = candidate
+                    print(f"[VIDEO] FFmpeg prêt : {candidate} (libx264 + AAC).", flush=True)
+                    return candidate
+                print(f"[VIDEO] FFmpeg ignoré : encodeurs H.264/AAC manquants ({candidate}).", flush=True)
+            except Exception as error:
+                print(f"[VIDEO] Vérification FFmpeg impossible ({candidate}) : {error}", flush=True)
+
+    raise RuntimeError(
+        "FFmpeg avec les encodeurs libx264 et AAC est introuvable. "
+        "Vérifie imageio-ffmpeg dans requirements.txt."
+    )
+
+
+def _transcode_video_bytes(raw_bytes, source_filename, message_id):
+    """Convertit une pièce jointe en MP4 H.264/AAC, avec dimensions et débit limités."""
+    if not raw_bytes:
+        raise ValueError("pièce jointe vidéo vide")
+    if len(raw_bytes) > MAX_VIDEO_ATTACHMENT_BYTES:
+        raise ValueError(
+            f"vidéo trop volumineuse ({len(raw_bytes)} octets ; limite "
+            f"{MAX_VIDEO_ATTACHMENT_BYTES} octets)"
+        )
+
+    digest = hashlib.sha256()
+    digest.update(str(message_id).encode("utf-8", "replace"))
+    digest.update(b"\0")
+    digest.update(raw_bytes)
+    cache_name = digest.hexdigest()[:24] + ".mp4"
+    final_path = os.path.join(MEDIA_CACHE_DIR, cache_name)
+    if os.path.isfile(final_path) and os.path.getsize(final_path) > 1024:
+        return cache_name
+
+    ffmpeg = _get_ffmpeg_executable()
+    source_ext = os.path.splitext(str(source_filename or "video"))[1].lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,8}", source_ext):
+        source_ext = ".bin"
+
+    os.makedirs(MEDIA_CACHE_DIR, exist_ok=True)
+    import tempfile as _tempfile
+    with _tempfile.TemporaryDirectory(prefix="livechat_transcode_", dir=MEDIA_CACHE_DIR) as work_dir:
+        input_path = os.path.join(work_dir, "source" + source_ext)
+        output_path = os.path.join(work_dir, "converted.mp4")
+        with open(input_path, "wb") as stream:
+            stream.write(raw_bytes)
+
+        # FFmpeg imprime les métadonnées sur stderr. Un code de retour non nul
+        # est normal ici, car aucune sortie n'est spécifiée pour la commande -i.
+        probe = subprocess.run(
+            [ffmpeg, "-hide_banner", "-i", input_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=25,
+            check=False,
+        )
+        probe_text = (probe.stderr or "") + "\n" + (probe.stdout or "")
+        if not re.search(r"Video:", probe_text, re.IGNORECASE):
+            raise ValueError("aucune piste vidéo lisible détectée")
+        duration_match = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", probe_text)
+        if duration_match:
+            hours, minutes, seconds = duration_match.groups()
+            duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+            if duration > MAX_VIDEO_DURATION_SECONDS:
+                raise ValueError(
+                    f"vidéo trop longue ({duration:.0f} s ; limite "
+                    f"{MAX_VIDEO_DURATION_SECONDS} s)"
+                )
+
+        source_has_audio = bool(re.search(r"Audio:", probe_text, re.IGNORECASE))
+        command = [
+            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", input_path,
+            "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+            "-vf", "scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            "-r", "30",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+            "-maxrate", "2200k", "-bufsize", "4400k", "-pix_fmt", "yuv420p",
+            "-profile:v", "baseline", "-level", "4.0", "-bf", "0", "-threads", "1",
+            "-c:a", "aac", "-profile:a", "aac_low", "-b:a", "128k", "-ac", "2", "-ar", "48000",
+            "-movflags", "+faststart", "-max_muxing_queue_size", "1024",
+            "-t", str(MAX_VIDEO_DURATION_SECONDS), output_path,
+        ]
+        converted = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=VIDEO_TRANSCODE_TIMEOUT_SECONDS,
+            check=False,
+        )
+        if converted.returncode != 0 or not os.path.isfile(output_path) or os.path.getsize(output_path) <= 1024:
+            detail = (converted.stderr or "")[-1200:]
+            raise RuntimeError(f"conversion FFmpeg échouée (code {converted.returncode}) : {detail}")
+
+        verify = subprocess.run(
+            [ffmpeg, "-hide_banner", "-i", output_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        output_info = verify.stderr or ""
+        if not re.search(r"Video:\s*h264", output_info, re.IGNORECASE):
+            raise RuntimeError("la sortie convertie ne contient pas une piste H.264 vérifiable")
+        output_has_aac = bool(re.search(r"Audio:\s*aac", output_info, re.IGNORECASE))
+        if source_has_audio and not output_has_aac:
+            raise RuntimeError("la vidéo source possède du son, mais la sortie AAC n'a pas été détectée")
+
+        temporary_final = final_path + ".tmp"
+        try:
+            shutil.copyfile(output_path, temporary_final)
+            os.replace(temporary_final, final_path)
+        finally:
+            if os.path.exists(temporary_final):
+                try:
+                    os.remove(temporary_final)
+                except OSError:
+                    pass
+
+        audio_note = "AAC stéréo 48 kHz" if output_has_aac else "source sans piste audio"
+        print(
+            f"[VIDEO] Conversion terminée : {cache_name}, {os.path.getsize(final_path)} octets, "
+            f"H.264 + {audio_note}.",
+            flush=True,
+        )
+    return cache_name
+
+
+async def _prepare_video_attachment(attachment, message_id):
+    size = int(getattr(attachment, "size", 0) or 0)
+    if size and size > MAX_VIDEO_ATTACHMENT_BYTES:
+        raise ValueError(
+            f"vidéo trop volumineuse ({size} octets ; limite "
+            f"{MAX_VIDEO_ATTACHMENT_BYTES} octets)"
+        )
+    raw_bytes = await attachment.read(use_cached=True)
+    return await asyncio.to_thread(
+        _transcode_video_bytes,
+        raw_bytes,
+        getattr(attachment, "filename", "video"),
+        message_id,
+    )
+
+
+def _discard_cached_video_for_item(item):
+    if not isinstance(item, dict):
+        return
+    filename = item.get("normalized_media_file")
+    if not _safe_cached_video_name(filename):
+        return
+    path = os.path.join(MEDIA_CACHE_DIR, filename)
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+            print(f"[VIDEO] Cache libéré : {filename}", flush=True)
+    except OSError as error:
+        print(f"[VIDEO] Suppression du cache impossible ({filename}) : {error}", flush=True)
+
+
+def cleanup_media_cache():
+    """Supprime les MP4 orphelins anciens ou en excès, jamais ceux de la file active."""
+    try:
+        with data_lock:
+            referenced = set()
+            if current_active_item:
+                name = current_active_item.get("normalized_media_file")
+                if name:
+                    referenced.add(name)
+            for item in global_queue:
+                name = item.get("normalized_media_file")
+                if name:
+                    referenced.add(name)
+        entries = []
+        total = 0
+        for name in os.listdir(MEDIA_CACHE_DIR):
+            path = os.path.join(MEDIA_CACHE_DIR, name)
+            if not _safe_cached_video_name(name) or not os.path.isfile(path):
+                continue
+            size = os.path.getsize(path)
+            total += size
+            entries.append((os.path.getmtime(path), name, path, size))
+        entries.sort()
+        cutoff = time.time() - 3 * 24 * 3600
+        for modified, name, path, size in entries:
+            if name in referenced:
+                continue
+            if modified < cutoff or total > MEDIA_CACHE_MAX_BYTES:
+                try:
+                    os.remove(path)
+                    total -= size
+                except OSError:
+                    pass
+    except Exception as error:
+        print(f"[VIDEO] Nettoyage du cache ignoré : {type(error).__name__}: {error}", flush=True)
+
+
+@app.route("/media/<filename>", methods=["GET", "HEAD"])
+def serve_normalized_video(filename):
+    # N'expose que la vidéo actuellement diffusée. Les clients n'ont pas besoin
+    # d'accéder aux fichiers en attente ou à d'autres fichiers du cache.
+    if not _safe_cached_video_name(filename):
+        abort(404)
+    with data_lock:
+        active_file = current_active_item.get("normalized_media_file") if current_active_item else None
+        if filename != active_file:
+            abort(404)
+    if not _cached_video_exists(filename):
+        abort(404)
+    return send_from_directory(
+        MEDIA_CACHE_DIR,
+        filename,
+        mimetype="video/mp4",
+        conditional=True,
+        max_age=3600,
+    )
 
 
 @app.route("/")
@@ -829,9 +1121,23 @@ async def restore_saved_queue_references():
             try:
                 message = await channel.fetch_message(int(message_id))
                 item["message_obj"] = message
-                # Les URL d'attachement peuvent expirer : reprendre l'URL fraîche du message Discord.
+                # Les URL Discord peuvent expirer ; reprendre l'URL fraîche et reconstruire
+                # le fichier standard si le disque de cache a été recréé.
                 if message.attachments and item.get("item_type") == "media":
-                    item["url"] = message.attachments[0].url
+                    attachment = message.attachments[0]
+                    item["url"] = attachment.url
+                    if _is_video_attachment(attachment) and not _cached_video_exists(item.get("normalized_media_file")):
+                        try:
+                            item["normalized_media_file"] = await _prepare_video_attachment(
+                                attachment, item.get("item_id") or message.id
+                            )
+                            print(f"[VIDEO] Média restauré et normalisé : {item['normalized_media_file']}", flush=True)
+                        except Exception as transcode_error:
+                            item["normalized_media_file"] = None
+                            print(
+                                f"[VIDEO] Restauration vidéo impossible : {type(transcode_error).__name__}: {transcode_error}",
+                                flush=True,
+                            )
             except Exception as error:
                 print(f"[QUEUE] Message source {message_id} introuvable; conservation des données média : {error}", flush=True)
 
@@ -879,9 +1185,110 @@ async def on_ready():
         print(f"[ERREUR] Salon cible {TARGET_CHANNEL_ID} introuvable dans le cache du bot.")
 
 
+async def enqueue_target_message(message):
+    """Prépare un message du salon cible puis l'insère dans la file commune."""
+    global current_active_item, global_queue
+    media_url = ""
+    attachment = message.attachments[0] if message.attachments else None
+    if attachment is not None:
+        media_url = attachment.url
+    elif "http" in (message.content or ""):
+        for word in message.content.split():
+            if word.startswith("http"):
+                media_url = word
+                break
+
+    raw_content = (message.content or "").strip()
+    has_text = bool(raw_content)
+    if not (media_url or has_text):
+        return
+
+    # Vérifie tôt les doublons pour éviter de convertir deux fois le même message.
+    message_id = str(message.id)
+    with data_lock:
+        active_id = str(current_active_item.get("item_id")) if current_active_item else None
+        queued_ids = {str(queued.get("item_id")) for queued in global_queue}
+        if message_id == active_id or message_id in queued_ids:
+            print(f"[QUEUE] Message {message_id} déjà présent, doublon ignoré.", flush=True)
+            return
+
+    item_type = "media" if media_url else "text"
+    display_content = message.content.replace(media_url, "").strip() if media_url else raw_content
+    text_duration_ms = max(8000, min(30000, 8000 + len(display_content) * 45))
+    normalized_media_file = None
+
+    if attachment is not None and _is_video_attachment(attachment):
+        try:
+            normalized_media_file = await _prepare_video_attachment(attachment, message.id)
+        except Exception as transcode_error:
+            print(
+                f"[VIDEO] Refus de diffusion du fichier non normalisé {message.id} : "
+                f"{type(transcode_error).__name__}: {transcode_error}",
+                flush=True,
+            )
+            try:
+                await message.reply(
+                    "⚠️ Je n'ai pas pu préparer cette vidéo pour tous les lecteurs. "
+                    "Elle est peut-être endommagée, trop volumineuse (limite 80 Mio), "
+                    "trop longue (limite 5 min) ou son format n'est pas décodable. "
+                    "Aucun média non converti n'a été envoyé aux overlays."
+                )
+            except Exception as reply_error:
+                print(f"[VIDEO] Impossible d'envoyer l'avertissement Discord : {reply_error}", flush=True)
+            return
+
+    item = {
+        "item_id": message_id,
+        "item_type": item_type,
+        "name": message.author.display_name,
+        "avatar": str(message.author.display_avatar.url) if message.author.display_avatar else "",
+        "content": display_content,
+        "url": media_url or None,
+        "duration_ms": text_duration_ms if item_type == "text" else None,
+        "normalized_media_file": normalized_media_file,
+        "message_obj": message,
+        "control_message": None,
+    }
+
+    dropped_item = None
+    with data_lock:
+        # Le verrou d'ingestion sérialise déjà on_message, mais on revérifie pour
+        # protéger la file contre un éventuel autre producteur.
+        active_id = str(current_active_item.get("item_id")) if current_active_item else None
+        queued_ids = {str(queued.get("item_id")) for queued in global_queue}
+        duplicate_item = message_id == active_id or message_id in queued_ids
+        if not duplicate_item:
+            if len(global_queue) >= 15:
+                dropped_item = global_queue.pop(0)
+                print(f"[QUEUE] File pleine, ancien élément abandonné : {dropped_item.get('item_id')}", flush=True)
+            if current_active_item is None:
+                current_active_item = item
+                playback_finished_by.clear()
+                playback_failed_by.clear()
+                is_first = True
+            else:
+                global_queue.append(item)
+                is_first = False
+        else:
+            is_first = False
+
+    if duplicate_item:
+        _discard_cached_video_for_item(item)
+        print(f"[QUEUE] Message {message_id} déjà présent, doublon ignoré.", flush=True)
+        return
+
+    if dropped_item:
+        _discard_cached_video_for_item(dropped_item)
+    persist_queue_state()
+    await send_control_message(item, is_active=is_first)
+    cleanup_media_cache()
+
+
+media_ingest_lock = asyncio.Lock()
+
+
 @bot.event
 async def on_message(message):
-    global current_active_item, global_queue
     if bot.user is not None and message.author.id == bot.user.id:
         return
 
@@ -891,61 +1298,9 @@ async def on_message(message):
         return
 
     if is_target_channel(message.channel):
-        media_url = ""
-        if message.attachments:
-            media_url = message.attachments[0].url
-        elif "http" in message.content:
-            for word in message.content.split():
-                if word.startswith("http"):
-                    media_url = word
-                    break
-
-        raw_content = (message.content or "").strip()
-        has_text = bool(raw_content)
-        if media_url or has_text:
-            item_type = "media" if media_url else "text"
-            display_content = (
-                message.content.replace(media_url, "").strip()
-                if media_url else raw_content
-            )
-            # Les messages texte seuls restent visibles assez longtemps pour être lus.
-            text_duration_ms = max(8000, min(30000, 8000 + len(display_content) * 45))
-
-            item = {
-                "item_id": str(message.id),
-                "item_type": item_type,
-                "name": message.author.display_name,
-                "avatar": str(message.author.display_avatar.url) if message.author.display_avatar else "",
-                "content": display_content,
-                "url": media_url or None,
-                "duration_ms": text_duration_ms if item_type == "text" else None,
-                "message_obj": message,
-                "control_message": None,
-            }
-            with data_lock:
-                message_id = str(message.id)
-                active_id = str(current_active_item.get("item_id")) if current_active_item else None
-                queued_ids = {str(queued.get("item_id")) for queued in global_queue}
-                duplicate_item = message_id == active_id or message_id in queued_ids
-                if not duplicate_item:
-                    if len(global_queue) > 15:
-                        dropped = global_queue.pop(0)
-                        print(f"[QUEUE] File pleine, ancien élément abandonné : {dropped.get('item_id')}", flush=True)
-                    if current_active_item is None:
-                        current_active_item = item
-                        playback_finished_by.clear()
-                        playback_failed_by.clear()
-                        is_first = True
-                    else:
-                        global_queue.append(item)
-                        is_first = False
-                else:
-                    is_first = False
-            if duplicate_item:
-                print(f"[QUEUE] Message {message_id} déjà présent, doublon ignoré.", flush=True)
-            else:
-                persist_queue_state()
-                await send_control_message(item, is_active=is_first)
+        # FFmpeg tourne dans un thread de travail ; la boucle Discord reste disponible.
+        async with media_ingest_lock:
+            await enqueue_target_message(message)
 
     await bot.process_commands(message)
     if is_target_channel(message.channel):
@@ -962,25 +1317,30 @@ class ItemStopView(discord.ui.View):
     async def stop_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         global current_active_item, global_queue, last_pop_time
+        old_item = None
         with data_lock:
             if current_active_item != self.item_ref:
                 return
+            old_item = current_active_item
             last_pop_time = time.time()
             playback_finished_by.clear()
             playback_failed_by.clear()
-            try:
-                if self.item_ref.get("control_message"):
-                    await self.item_ref["control_message"].delete()
-            except Exception:
-                pass
             if global_queue:
                 current_active_item = global_queue.pop(0)
-                asyncio.run_coroutine_threadsafe(
-                    activate_next_item_message(current_active_item), bot.loop
-                )
+                next_item = current_active_item
             else:
                 current_active_item = None
-            persist_queue_state()
+                next_item = None
+        try:
+            if old_item and old_item.get("control_message"):
+                await old_item["control_message"].delete()
+        except Exception:
+            pass
+        _discard_cached_video_for_item(old_item)
+        if next_item:
+            asyncio.run_coroutine_threadsafe(activate_next_item_message(next_item), bot.loop)
+        persist_queue_state()
+        cleanup_media_cache()
 
 
 def _queue_status_text(item, active):
@@ -1044,6 +1404,7 @@ def _advance_shared_item_locked(log_reason):
     if old_item is None:
         return None
     old_item_id = _current_item_id_locked()
+    _discard_cached_video_for_item(old_item)
 
     last_pop_time = time.time()
     if old_item.get("control_message") and bot.loop and bot.loop.is_running():
@@ -1125,6 +1486,12 @@ def get_next_meme():
 
         if current_active_item:
             active_url = current_active_item.get("url")
+            normalized_file = current_active_item.get("normalized_media_file")
+            normalized_media = _cached_video_exists(normalized_file)
+            if normalized_media:
+                active_url = request.host_url.rstrip("/") + url_for(
+                    "serve_normalized_video", filename=normalized_file
+                )
             item_id = str(
                 current_active_item.get("item_id")
                 or getattr(current_active_item.get("message_obj"), "id", active_url or "")
@@ -1138,6 +1505,8 @@ def get_next_meme():
                 "content": current_active_item.get("content", ""),
                 "url": active_url,
                 "duration_ms": current_active_item.get("duration_ms"),
+                "content_type": "video/mp4" if normalized_media else "",
+                "normalized": bool(normalized_media),
                 "position": position,
                 "game_mode": game_mode,
                 "status": "active",

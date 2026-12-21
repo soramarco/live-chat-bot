@@ -31,7 +31,7 @@ except (AttributeError, OSError):
     pass
 
 app = Flask(__name__)
-BOT_BUILD_ID = "2026-12-21-universal-video-v2"
+BOT_BUILD_ID = "2026-12-21-max-reliability-v3"
 
 STORAGE_FILE = os.environ.get("BOT_STORAGE_FILE", "bot_storage.json")
 QUEUE_STATE_FILE = os.environ.get("BOT_QUEUE_STATE_FILE", "bot_queue_state.json")
@@ -73,10 +73,10 @@ personal_panel_open_lock = asyncio.Lock()
 data_lock = threading.RLock()
 last_pop_time = 0
 
-# Les overlays partagent le même média, mais la fin de lecture doit être
-# confirmée par tous les clients actifs récemment vus : un PC qui termine ou
-# échoue plus vite ne doit plus couper la vidéo chez les autres.
-CLIENT_HEARTBEAT_TTL = 35.0
+# Les overlays partagent le même média. Une fenêtre de 90 s évite d’exclure
+# un PC qui télécharge lentement une vidéo normalisée volumineuse.
+# Un client réellement fermé est exclu après expiration de cette fenêtre.
+CLIENT_HEARTBEAT_TTL = 90.0
 client_last_seen = {}        # discord_user_id -> time.monotonic() du dernier GET
 playback_finished_by = set() # utilisateurs ayant fini normalement le média courant
 playback_failed_by = set()   # utilisateurs qui n'ont pas pu lire le média courant
@@ -98,6 +98,15 @@ def _unique_names(values):
     return result
 
 
+def _looks_like_discord_video_attachment_url(value):
+    """Reconnaît les anciennes pièces jointes vidéo Discord sauvegardées avant normalisation."""
+    raw = str(value or "").split("#", 1)[0].split("?", 1)[0].lower()
+    is_discord_attachment = (
+        "cdn.discordapp.com/attachments/" in raw
+        or "media.discordapp.net/attachments/" in raw
+    )
+    return is_discord_attachment and raw.endswith(VIDEO_ATTACHMENT_EXTS)
+
 
 def _serialise_queue_item(item):
     if not isinstance(item, dict):
@@ -106,7 +115,10 @@ def _serialise_queue_item(item):
     control_message = item.get("control_message")
     message_id = getattr(message_obj, "id", None) or item.get("_saved_message_id") or item.get("item_id")
     control_message_id = getattr(control_message, "id", None) or item.get("_saved_control_message_id")
-    fields = ("item_id", "item_type", "name", "avatar", "content", "url", "duration_ms", "normalized_media_file")
+    fields = (
+        "item_id", "item_type", "name", "avatar", "content", "url", "duration_ms",
+        "normalized_media_file", "requires_normalization",
+    )
     saved = {key: item.get(key) for key in fields}
     saved["message_id"] = str(message_id) if message_id else None
     saved["control_message_id"] = str(control_message_id) if control_message_id else None
@@ -116,8 +128,17 @@ def _serialise_queue_item(item):
 def _deserialise_queue_item(saved):
     if not isinstance(saved, dict):
         return None
-    fields = ("item_id", "item_type", "name", "avatar", "content", "url", "duration_ms", "normalized_media_file")
+    fields = (
+        "item_id", "item_type", "name", "avatar", "content", "url", "duration_ms",
+        "normalized_media_file", "requires_normalization",
+    )
     item = {key: saved.get(key) for key in fields}
+    # Compatibilité avec les files créées avant l'ajout du champ explicite.
+    item["requires_normalization"] = bool(
+        item.get("requires_normalization")
+        or item.get("normalized_media_file")
+        or _looks_like_discord_video_attachment_url(item.get("url"))
+    )
     item["message_obj"] = None
     item["control_message"] = None
     item["_saved_message_id"] = saved.get("message_id") or saved.get("item_id")
@@ -383,7 +404,7 @@ def _cached_video_exists(filename):
 
 
 def _get_ffmpeg_executable():
-    """Retourne un FFmpeg qui possède bien les encodeurs H.264 et AAC."""
+    """Trouve FFmpeg avec libx264/AAC; privilégie le binaire système déjà fourni par l'hébergeur."""
     global _FFMPEG_EXE
     with _FFMPEG_LOCK:
         if _FFMPEG_EXE and os.path.isfile(_FFMPEG_EXE):
@@ -392,22 +413,17 @@ def _get_ffmpeg_executable():
         candidates = []
         configured = os.environ.get("FFMPEG_BINARY", "").strip()
         if configured:
-            candidates.append(configured)
+            candidates.append(shutil.which(configured) or configured)
         system_ffmpeg = shutil.which("ffmpeg")
         if system_ffmpeg:
             candidates.append(system_ffmpeg)
-        try:
-            import imageio_ffmpeg
-            candidates.append(imageio_ffmpeg.get_ffmpeg_exe())
-        except Exception as error:
-            print(f"[VIDEO] Binaire imageio-ffmpeg indisponible : {type(error).__name__}: {error}", flush=True)
 
-        seen = set()
-        for candidate in candidates:
+        def validate(candidate):
+            if not candidate:
+                return None
             candidate = os.path.abspath(candidate)
-            if candidate in seen or not os.path.isfile(candidate):
-                continue
-            seen.add(candidate)
+            if not os.path.isfile(candidate):
+                return None
             try:
                 result = subprocess.run(
                     [candidate, "-hide_banner", "-encoders"],
@@ -419,16 +435,46 @@ def _get_ffmpeg_executable():
                 )
                 encoders = result.stdout or ""
                 if "libx264" in encoders and re.search(r"\baac\b", encoders):
-                    _FFMPEG_EXE = candidate
-                    print(f"[VIDEO] FFmpeg prêt : {candidate} (libx264 + AAC).", flush=True)
                     return candidate
-                print(f"[VIDEO] FFmpeg ignoré : encodeurs H.264/AAC manquants ({candidate}).", flush=True)
+                print(
+                    f"[VIDEO] FFmpeg ignoré : encodeurs H.264/AAC manquants ({candidate}).",
+                    flush=True,
+                )
             except Exception as error:
                 print(f"[VIDEO] Vérification FFmpeg impossible ({candidate}) : {error}", flush=True)
+            return None
+
+        seen = set()
+        for candidate in candidates:
+            candidate = os.path.abspath(candidate)
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            valid = validate(candidate)
+            if valid:
+                _FFMPEG_EXE = valid
+                print(f"[VIDEO] FFmpeg prêt : {valid} (libx264 + AAC).", flush=True)
+                return valid
+
+        # imageio-ffmpeg est un secours portable, pas une dépendance obligatoire
+        # lorsque l'hébergeur fournit déjà /usr/bin/ffmpeg.
+        try:
+            import imageio_ffmpeg
+            bundled = imageio_ffmpeg.get_ffmpeg_exe()
+            valid = validate(bundled)
+            if valid:
+                _FFMPEG_EXE = valid
+                print(f"[VIDEO] FFmpeg de secours prêt : {valid} (libx264 + AAC).", flush=True)
+                return valid
+        except Exception as error:
+            print(
+                f"[VIDEO] Secours imageio-ffmpeg indisponible : {type(error).__name__}: {error}",
+                flush=True,
+            )
 
     raise RuntimeError(
         "FFmpeg avec les encodeurs libx264 et AAC est introuvable. "
-        "Vérifie imageio-ffmpeg dans requirements.txt."
+        "Installe FFmpeg système ou ajoute imageio-ffmpeg pour cet hébergeur."
     )
 
 
@@ -1099,7 +1145,8 @@ async def repost_bottom_panel(channel, move_to_bottom=False):
 
 
 async def restore_saved_queue_references():
-    """Reconnecte les messages Discord référencés par la file sauvegardée."""
+    """Reconnecte les messages Discord et reconstruit les MP4 normalisés manquants."""
+    global current_active_item, global_queue
     channel = bot.get_channel(TARGET_CHANNEL_ID)
     if channel is None:
         try:
@@ -1115,48 +1162,100 @@ async def restore_saved_queue_references():
         items.extend((item, False) for item in global_queue)
 
     restored = 0
+    failed_item_ids = set()
     for item, is_active in items:
-        message_id = item.get("_saved_message_id") or item.get("item_id")
-        if message_id and item.get("message_obj") is None:
-            try:
-                message = await channel.fetch_message(int(message_id))
-                item["message_obj"] = message
-                # Les URL Discord peuvent expirer ; reprendre l'URL fraîche et reconstruire
-                # le fichier standard si le disque de cache a été recréé.
-                if message.attachments and item.get("item_type") == "media":
-                    attachment = message.attachments[0]
-                    item["url"] = attachment.url
-                    if _is_video_attachment(attachment) and not _cached_video_exists(item.get("normalized_media_file")):
-                        try:
-                            item["normalized_media_file"] = await _prepare_video_attachment(
-                                attachment, item.get("item_id") or message.id
-                            )
-                            print(f"[VIDEO] Média restauré et normalisé : {item['normalized_media_file']}", flush=True)
-                        except Exception as transcode_error:
-                            item["normalized_media_file"] = None
-                            print(
-                                f"[VIDEO] Restauration vidéo impossible : {type(transcode_error).__name__}: {transcode_error}",
-                                flush=True,
-                            )
-            except Exception as error:
-                print(f"[QUEUE] Message source {message_id} introuvable; conservation des données média : {error}", flush=True)
+        item_id = str(item.get("item_id") or item.get("_saved_message_id") or "")
+        item["requires_normalization"] = bool(
+            item.get("requires_normalization")
+            or item.get("normalized_media_file")
+            or _looks_like_discord_video_attachment_url(item.get("url"))
+        )
 
+        # Les vues Discord persistées ne sont pas attachées au nouveau processus.
         control_id = item.get("_saved_control_message_id")
         if control_id:
-            # Les vues Discord créées avant le redémarrage ne sont plus attachées
-            # au nouveau processus. On remplace l'ancien contrôle par une vue neuve.
             try:
                 old_control = await channel.fetch_message(int(control_id))
                 await old_control.delete()
             except Exception:
                 pass
         item["control_message"] = None
+
+        message = item.get("message_obj")
+        message_id = item.get("_saved_message_id") or item_id
+        if message is None and message_id:
+            try:
+                message = await channel.fetch_message(int(message_id))
+                item["message_obj"] = message
+            except Exception as error:
+                print(
+                    f"[QUEUE] Message source {message_id} introuvable pendant la restauration: {error}",
+                    flush=True,
+                )
+
+        attachment = None
+        if message is not None and getattr(message, "attachments", None):
+            attachment = message.attachments[0]
+            item["url"] = attachment.url
+
+        # Une vidéo Discord ne doit JAMAIS retomber sur son URL d'origine si le
+        # cache local a disparu : cela réintroduirait les incompatibilités de codecs.
+        if item["requires_normalization"] and not _cached_video_exists(item.get("normalized_media_file")):
+            if attachment is None or not _is_video_attachment(attachment):
+                failed_item_ids.add(item_id)
+                print(
+                    f"[VIDEO] Restauration impossible pour {item_id}: source vidéo inaccessible; élément écarté.",
+                    flush=True,
+                )
+                continue
+            try:
+                item["normalized_media_file"] = await _prepare_video_attachment(
+                    attachment, item.get("item_id") or message.id
+                )
+                item["requires_normalization"] = True
+                print(
+                    f"[VIDEO] Média restauré et normalisé : {item['normalized_media_file']}",
+                    flush=True,
+                )
+            except Exception as transcode_error:
+                failed_item_ids.add(item_id)
+                item["normalized_media_file"] = None
+                print(
+                    f"[VIDEO] Restauration vidéo impossible pour {item_id}: "
+                    f"{type(transcode_error).__name__}: {transcode_error}; élément écarté.",
+                    flush=True,
+                )
+                continue
+
         if item.get("message_obj") is not None:
             await send_control_message(item, is_active=is_active)
-        if item.get("message_obj") is not None:
             restored += 1
 
+    next_item_to_activate = None
+    if failed_item_ids:
+        with data_lock:
+            active_id = str(current_active_item.get("item_id")) if current_active_item else None
+            if active_id in failed_item_ids:
+                _discard_cached_video_for_item(current_active_item)
+                current_active_item = None
+                playback_finished_by.clear()
+                playback_failed_by.clear()
+            global_queue[:] = [
+                queued for queued in global_queue
+                if str(queued.get("item_id")) not in failed_item_ids
+            ]
+            if current_active_item is None and global_queue:
+                current_active_item = global_queue.pop(0)
+                next_item_to_activate = current_active_item
+
     persist_queue_state()
+    if next_item_to_activate and next_item_to_activate.get("control_message"):
+        await activate_next_item_message(next_item_to_activate)
+    if failed_item_ids:
+        print(
+            f"[QUEUE] {len(failed_item_ids)} vidéo(s) non récupérable(s) retirée(s) après redémarrage.",
+            flush=True,
+        )
     print(f"[QUEUE] Références Discord restaurées : {restored}/{len(items)} élément(s).", flush=True)
 
 
@@ -1246,6 +1345,7 @@ async def enqueue_target_message(message):
         "url": media_url or None,
         "duration_ms": text_duration_ms if item_type == "text" else None,
         "normalized_media_file": normalized_media_file,
+        "requires_normalization": bool(attachment is not None and _is_video_attachment(attachment)),
         "message_obj": message,
         "control_message": None,
     }
@@ -1483,6 +1583,17 @@ def get_next_meme():
             position = "right"
             user_positions[user_id] = position
             swift_save_data()
+
+        while current_active_item and current_active_item.get("requires_normalization"):
+            normalized_file = current_active_item.get("normalized_media_file")
+            if _cached_video_exists(normalized_file):
+                break
+            missing_id = _current_item_id_locked()
+            print(
+                f"[VIDEO] Cache normalisé absent pour {missing_id}; élément écarté sans servir l'original.",
+                flush=True,
+            )
+            _advance_shared_item_locked("cache MP4 normalisé absent")
 
         if current_active_item:
             active_url = current_active_item.get("url")
@@ -1833,6 +1944,13 @@ async def run_discord_with_backoff(token):
 async def main():
     print(f"[BUILD] BOT_BUILD_ID={BOT_BUILD_ID}", flush=True)
     print("[STARTUP] main() démarré.", flush=True)
+    try:
+        _get_ffmpeg_executable()
+    except Exception as media_error:
+        print(
+            f"[VIDEO] Conversion indisponible au démarrage (API et Discord restent actifs): {media_error}",
+            flush=True,
+        )
     flask_thread = Thread(target=run_flask, daemon=True, name="flask-server")
     flask_thread.start()
     print(f"[STARTUP] Thread Flask lancé (alive={flask_thread.is_alive()}).", flush=True)

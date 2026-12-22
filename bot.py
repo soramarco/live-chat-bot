@@ -31,7 +31,7 @@ except (AttributeError, OSError):
     pass
 
 app = Flask(__name__)
-BOT_BUILD_ID = "2026-12-21-max-reliability-v3"
+BOT_BUILD_ID = "2026-12-22-async-video-ingest-v1"
 
 STORAGE_FILE = os.environ.get("BOT_STORAGE_FILE", "bot_storage.json")
 QUEUE_STATE_FILE = os.environ.get("BOT_QUEUE_STATE_FILE", "bot_queue_state.json")
@@ -1232,8 +1232,8 @@ async def restore_saved_queue_references():
             restored += 1
 
     next_item_to_activate = None
-    if failed_item_ids:
-        with data_lock:
+    with data_lock:
+        if failed_item_ids:
             active_id = str(current_active_item.get("item_id")) if current_active_item else None
             if active_id in failed_item_ids:
                 _discard_cached_video_for_item(current_active_item)
@@ -1244,9 +1244,7 @@ async def restore_saved_queue_references():
                 queued for queued in global_queue
                 if str(queued.get("item_id")) not in failed_item_ids
             ]
-            if current_active_item is None and global_queue:
-                current_active_item = global_queue.pop(0)
-                next_item_to_activate = current_active_item
+        next_item_to_activate = _promote_next_ready_item_locked()
 
     persist_queue_state()
     if next_item_to_activate and next_item_to_activate.get("control_message"):
@@ -1285,7 +1283,7 @@ async def on_ready():
 
 
 async def enqueue_target_message(message):
-    """Prépare un message du salon cible puis l'insère dans la file commune."""
+    """Ajoute immédiatement le média à la file; les vidéos sont préparées en arrière-plan."""
     global current_active_item, global_queue
     media_url = ""
     attachment = message.attachments[0] if message.attachments else None
@@ -1302,39 +1300,11 @@ async def enqueue_target_message(message):
     if not (media_url or has_text):
         return
 
-    # Vérifie tôt les doublons pour éviter de convertir deux fois le même message.
     message_id = str(message.id)
-    with data_lock:
-        active_id = str(current_active_item.get("item_id")) if current_active_item else None
-        queued_ids = {str(queued.get("item_id")) for queued in global_queue}
-        if message_id == active_id or message_id in queued_ids:
-            print(f"[QUEUE] Message {message_id} déjà présent, doublon ignoré.", flush=True)
-            return
-
+    is_video = bool(attachment is not None and _is_video_attachment(attachment))
     item_type = "media" if media_url else "text"
     display_content = message.content.replace(media_url, "").strip() if media_url else raw_content
     text_duration_ms = max(8000, min(30000, 8000 + len(display_content) * 45))
-    normalized_media_file = None
-
-    if attachment is not None and _is_video_attachment(attachment):
-        try:
-            normalized_media_file = await _prepare_video_attachment(attachment, message.id)
-        except Exception as transcode_error:
-            print(
-                f"[VIDEO] Refus de diffusion du fichier non normalisé {message.id} : "
-                f"{type(transcode_error).__name__}: {transcode_error}",
-                flush=True,
-            )
-            try:
-                await message.reply(
-                    "⚠️ Je n'ai pas pu préparer cette vidéo pour tous les lecteurs. "
-                    "Elle est peut-être endommagée, trop volumineuse (limite 80 Mio), "
-                    "trop longue (limite 5 min) ou son format n'est pas décodable. "
-                    "Aucun média non converti n'a été envoyé aux overlays."
-                )
-            except Exception as reply_error:
-                print(f"[VIDEO] Impossible d'envoyer l'avertissement Discord : {reply_error}", flush=True)
-            return
 
     item = {
         "item_id": message_id,
@@ -1344,43 +1314,114 @@ async def enqueue_target_message(message):
         "content": display_content,
         "url": media_url or None,
         "duration_ms": text_duration_ms if item_type == "text" else None,
-        "normalized_media_file": normalized_media_file,
-        "requires_normalization": bool(attachment is not None and _is_video_attachment(attachment)),
+        "normalized_media_file": None,
+        "requires_normalization": is_video,
         "message_obj": message,
         "control_message": None,
     }
 
     dropped_item = None
     with data_lock:
-        # Le verrou d'ingestion sérialise déjà on_message, mais on revérifie pour
-        # protéger la file contre un éventuel autre producteur.
         active_id = str(current_active_item.get("item_id")) if current_active_item else None
         queued_ids = {str(queued.get("item_id")) for queued in global_queue}
-        duplicate_item = message_id == active_id or message_id in queued_ids
-        if not duplicate_item:
-            if len(global_queue) >= 15:
-                dropped_item = global_queue.pop(0)
-                print(f"[QUEUE] File pleine, ancien élément abandonné : {dropped_item.get('item_id')}", flush=True)
-            if current_active_item is None:
-                current_active_item = item
-                playback_finished_by.clear()
-                playback_failed_by.clear()
-                is_first = True
-            else:
-                global_queue.append(item)
-                is_first = False
-        else:
-            is_first = False
+        if message_id == active_id or message_id in queued_ids:
+            print(f"[QUEUE] Message {message_id} déjà présent, doublon ignoré.", flush=True)
+            return
 
-    if duplicate_item:
-        _discard_cached_video_for_item(item)
-        print(f"[QUEUE] Message {message_id} déjà présent, doublon ignoré.", flush=True)
-        return
+        if len(global_queue) >= 15:
+            dropped_item = global_queue.pop(0)
+            print(f"[QUEUE] File pleine, ancien élément abandonné : {dropped_item.get('item_id')}", flush=True)
+        global_queue.append(item)
+        promoted_item = _promote_next_ready_item_locked()
+        is_first = promoted_item is item
 
     if dropped_item:
         _discard_cached_video_for_item(dropped_item)
     persist_queue_state()
+
+    # Le message de statut apparaît tout de suite dans Discord. Le téléchargement
+    # et FFmpeg démarrent ensuite sans bloquer la réception des prochains messages.
     await send_control_message(item, is_active=is_first)
+    if is_video:
+        asyncio.create_task(
+            _prepare_queued_video_item(item, attachment),
+            name=f"livechat-video-{message_id}",
+        )
+    cleanup_media_cache()
+
+
+# Une seule conversion à la fois protège le CPU et la RAM d'Altare. Les messages
+# restent néanmoins ajoutés à la file immédiatement pendant qu'une vidéo travaille.
+video_prepare_semaphore = asyncio.Semaphore(1)
+
+
+async def _prepare_queued_video_item(item, attachment):
+    """Normalise une vidéo déjà en file, puis la rend active dès qu'elle est prête."""
+    global current_active_item
+    message_id = str(item.get("item_id") or "inconnu")
+    started = time.monotonic()
+    try:
+        async with video_prepare_semaphore:
+            print(f"[VIDEO] Préparation asynchrone démarrée : {message_id}", flush=True)
+            normalized_file = await _prepare_video_attachment(attachment, message_id)
+        if not normalized_file:
+            raise RuntimeError("FFmpeg n'a retourné aucun fichier normalisé")
+    except Exception as transcode_error:
+        next_item = None
+        with data_lock:
+            global_queue[:] = [queued for queued in global_queue if queued is not item]
+            if current_active_item is item:
+                current_active_item = None
+                playback_finished_by.clear()
+                playback_failed_by.clear()
+            next_item = _promote_next_ready_item_locked()
+        persist_queue_state()
+        try:
+            control = item.get("control_message")
+            warning = (
+                "⚠️ Vidéo non diffusée : préparation impossible. Elle est peut-être trop volumineuse "
+                "(limite 80 Mio), trop longue (limite 5 min), endommagée ou dans un format illisible."
+            )
+            if control is not None:
+                await control.edit(content=warning, view=None)
+            else:
+                await item["message_obj"].reply(warning)
+        except Exception as reply_error:
+            print(f"[VIDEO] Impossible d'envoyer l'avertissement Discord : {reply_error}", flush=True)
+        if next_item and next_item.get("control_message"):
+            await activate_next_item_message(next_item)
+        print(
+            f"[VIDEO] Préparation échouée pour {message_id} : "
+            f"{type(transcode_error).__name__}: {transcode_error}",
+            flush=True,
+        )
+        cleanup_media_cache()
+        return
+
+    next_item = None
+    still_queued = False
+    with data_lock:
+        item["normalized_media_file"] = normalized_file
+        still_queued = any(queued is item for queued in global_queue)
+        if still_queued:
+            next_item = _promote_next_ready_item_locked()
+
+    if not still_queued:
+        # L'élément a pu être retiré de la file (file pleine / Stop / modération)
+        # pendant la conversion : ne pas conserver un MP4 orphelin.
+        _discard_cached_video_for_item(item)
+        print(f"[VIDEO] Préparation terminée mais élément retiré de la file : {message_id}", flush=True)
+        return
+
+    persist_queue_state()
+    if next_item and next_item.get("control_message"):
+        await activate_next_item_message(next_item)
+    elapsed = time.monotonic() - started
+    print(
+        f"[VIDEO] Vidéo prête pour le Live-Chat : {message_id} en {elapsed:.1f} s "
+        f"({normalized_file}).",
+        flush=True,
+    )
     cleanup_media_cache()
 
 
@@ -1425,12 +1466,8 @@ class ItemStopView(discord.ui.View):
             last_pop_time = time.time()
             playback_finished_by.clear()
             playback_failed_by.clear()
-            if global_queue:
-                current_active_item = global_queue.pop(0)
-                next_item = current_active_item
-            else:
-                current_active_item = None
-                next_item = None
+            current_active_item = None
+            next_item = _promote_next_ready_item_locked()
         try:
             if old_item and old_item.get("control_message"):
                 await old_item["control_message"].delete()
@@ -1445,6 +1482,8 @@ class ItemStopView(discord.ui.View):
 
 def _queue_status_text(item, active):
     is_text = item.get("item_type") == "text"
+    if item.get("requires_normalization") and not _cached_video_exists(item.get("normalized_media_file")):
+        return "⚙️ **Vidéo reçue — préparation en cours...**"
     if active:
         return "💬 **Message texte en cours d'affichage...**" if is_text else "🎬 **Média en cours de diffusion...**"
     return "⏳ **En attente dans la file...**"
@@ -1497,6 +1536,31 @@ def _current_item_id_locked():
     )
 
 
+def _queue_item_is_ready(item):
+    if not isinstance(item, dict):
+        return False
+    if not item.get("requires_normalization"):
+        return True
+    return _cached_video_exists(item.get("normalized_media_file"))
+
+
+def _promote_next_ready_item_locked():
+    """Promote uniquement la tête de file si sa vidéo est déjà normalisée.
+
+    Appelé avec data_lock détenu. Ne saute jamais une vidéo en préparation,
+    afin de préserver strictement l'ordre d'arrivée des messages Discord.
+    """
+    global current_active_item, global_queue
+    if current_active_item is not None or not global_queue:
+        return None
+    if not _queue_item_is_ready(global_queue[0]):
+        return None
+    current_active_item = global_queue.pop(0)
+    playback_finished_by.clear()
+    playback_failed_by.clear()
+    return current_active_item
+
+
 def _advance_shared_item_locked(log_reason):
     """Avance la file pendant que data_lock est détenu; renvoie le nom suivant."""
     global current_active_item, global_queue, last_pop_time
@@ -1513,17 +1577,14 @@ def _advance_shared_item_locked(log_reason):
         except RuntimeError as error:
             print(f"[QUEUE] Suppression du contrôle différée impossible : {error}", flush=True)
 
-    if global_queue:
-        current_active_item = global_queue.pop(0)
-        if current_active_item.get("control_message") and bot.loop and bot.loop.is_running():
-            try:
-                asyncio.run_coroutine_threadsafe(activate_next_item_message(current_active_item), bot.loop)
-            except RuntimeError as error:
-                print(f"[QUEUE] Activation du contrôle suivant différée impossible : {error}", flush=True)
-        next_name = current_active_item.get("name")
-    else:
-        current_active_item = None
-        next_name = None
+    current_active_item = None
+    promoted_item = _promote_next_ready_item_locked()
+    if promoted_item and promoted_item.get("control_message") and bot.loop and bot.loop.is_running():
+        try:
+            asyncio.run_coroutine_threadsafe(activate_next_item_message(promoted_item), bot.loop)
+        except RuntimeError as error:
+            print(f"[QUEUE] Activation du contrôle suivant différée impossible : {error}", flush=True)
+    next_name = promoted_item.get("name") if promoted_item else None
 
     playback_finished_by.clear()
     playback_failed_by.clear()
